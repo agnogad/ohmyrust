@@ -591,6 +591,64 @@ fn port_and_fix_commands_work_end_to_end() {
 }
 
 #[test]
+fn fix_allow_reasons_preserves_strings_and_block_comments() {
+    let tmp = TempGuard(temp_dir("allow-reasons"));
+    fs::create_dir_all(tmp.0.join("src")).expect("mkdir src");
+    fs::write(
+        tmp.0.join("Cargo.toml"),
+        "[package]\nname = \"allow-reasons\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    let source = tmp.0.join("src/lib.rs");
+    let hidden = r##"const RAW: &str = r#"
+#[allow(unused_variables)]
+"#;
+const COOKED: &str = "
+#[allow(unused_mut)]
+";
+/* outer
+/* nested */
+#[allow(unused_imports)]
+*/
+"##;
+    let original = format!(
+        "#![allow(dead_code)]\n{hidden}#[allow(unused_macros)] // keep this comment\nfn demo() {{}}\n"
+    );
+    fs::write(&source, &original).expect("write lib.rs");
+
+    let dry_run = run_fix(Some(&tmp.0), ApplyMode::DryRun);
+    let would_fix = dry_run
+        .steps
+        .iter()
+        .find(|step| step.name == "allow_reasons")
+        .expect("allow reasons step");
+    assert_eq!(would_fix.status, "would_fix");
+    assert_eq!(
+        would_fix.detail,
+        "Would add reason placeholders to 2 #[allow(...)] attribute(s)."
+    );
+    assert_eq!(fs::read_to_string(&source).expect("read lib.rs"), original);
+
+    let applied = run_fix(Some(&tmp.0), ApplyMode::Apply);
+    let allow_reasons = applied
+        .steps
+        .iter()
+        .find(|step| step.name == "allow_reasons")
+        .expect("allow reasons step");
+    assert_eq!(allow_reasons.status, "pass");
+    assert_eq!(
+        allow_reasons.detail,
+        "Added reason placeholders to 2 #[allow(...)] attribute(s) in 1 file(s)."
+    );
+    let updated = fs::read_to_string(&source).expect("read lib.rs");
+    assert!(updated.contains(hidden), "{updated}");
+    assert!(updated.contains(r#"#![allow(dead_code, reason = "TODO: document reason")]"#));
+    assert!(updated.contains(
+        r#"#[allow(unused_macros, reason = "TODO: document reason")] // keep this comment"#
+    ));
+}
+
+#[test]
 fn deps_timings_mcp_sarif_hooks_and_resolve_wrapper_work() {
     let tmp = TempGuard(temp_dir("advanced"));
     fs::create_dir_all(tmp.0.join("src")).expect("mkdir src");

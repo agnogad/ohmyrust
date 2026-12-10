@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::audit::{AuditOptions, run_audit};
+use crate::audit_strip::strip_comments_and_strings;
 use crate::cli::{ApplyMode, ArgCursor, OutputMode, OverwriteMode, StrictMode, required_value};
 use crate::fs_util::{atomic_write, resolve_cwd, run_command_with_timeout, tail_chars};
 use crate::init::{HooksMode, InitOptions, plan_init};
@@ -350,24 +351,26 @@ fn fix_allow_reasons(cwd: &Path, apply: ApplyMode) -> FixStep {
         let Ok(content) = fs::read_to_string(&file) else {
             continue;
         };
+        let lines: Vec<_> = content.lines().collect();
+        let stripped_lines = strip_comments_and_strings(&lines);
         let mut changed = false;
         let mut out_lines = Vec::new();
-        for line in content.lines() {
+        for (line, stripped) in lines.into_iter().zip(stripped_lines) {
             let trimmed = line.trim();
             let (code_only, trailing_comment) = match trimmed.find("//") {
                 Some(pos) => (trimmed[..pos].trim_end(), &trimmed[pos..]),
                 None => (trimmed, ""),
             };
-            if (code_only.starts_with("#[allow(") || code_only.starts_with("#![allow("))
+            // Use the stripped line to find real attributes, but rewrite the original
+            // line to retain indentation, lint names and comments.
+            let stripped = stripped.trim_start();
+            if let Some(attr_prefix) = ["#[allow(", "#![allow("]
+                .into_iter()
+                .find(|&prefix| code_only.starts_with(prefix) && stripped.starts_with(prefix))
                 && code_only.ends_with(")]")
                 && !code_only.contains("reason =")
                 && !code_only.contains("reason=")
             {
-                let attr_prefix = if code_only.starts_with("#![allow(") {
-                    "#![allow("
-                } else {
-                    "#[allow("
-                };
                 let inner = code_only[attr_prefix.len()..code_only.len() - 2]
                     .trim()
                     .trim_end_matches(',');
