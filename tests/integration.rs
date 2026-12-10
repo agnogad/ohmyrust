@@ -1543,3 +1543,64 @@ fn regression_fixes_for_mcp_inspect_and_audit_precision() {
         "{inspect_res}"
     );
 }
+
+#[test]
+fn cli_subcommands_share_help_and_unknown_flag_handling() {
+    let bin = ohmyrust_bin();
+    for sub in ["doctor", "clean", "deps", "port", "timings"] {
+        for help in ["-h", "--help"] {
+            let out = Command::new(&bin)
+                .arg(sub)
+                .arg(help)
+                .output()
+                .expect("run help");
+            assert!(
+                out.status.success(),
+                "`{sub} {help}` should exit 0, got {:?}",
+                out.status.code()
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                text.contains("Usage: ohmyrust"),
+                "`{sub} {help}` should print the usage line, got {text:?}"
+            );
+        }
+
+        let unknown = Command::new(&bin)
+            .arg(sub)
+            .arg("--not-a-flag")
+            .output()
+            .expect("run unknown flag");
+        assert_eq!(
+            unknown.status.code(),
+            Some(2),
+            "`{sub} --not-a-flag` should exit 2"
+        );
+
+        let missing = Command::new(&bin)
+            .arg(sub)
+            .arg("--cwd")
+            .output()
+            .expect("run missing value");
+        assert_eq!(
+            missing.status.code(),
+            Some(2),
+            "`{sub} --cwd` without a value should exit 2"
+        );
+    }
+}
+
+#[test]
+fn clean_rejects_an_invalid_min_mb() {
+    let out = Command::new(ohmyrust_bin())
+        .arg("clean")
+        .arg("--min-mb=not-a-number")
+        .output()
+        .expect("run clean");
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--min-mb requires a non-negative number"),
+        "got {err:?}"
+    );
+}

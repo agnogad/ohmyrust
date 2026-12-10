@@ -126,6 +126,26 @@ pub(crate) fn case_command_output(
     }
 }
 
+/// Prints a CLI usage error in the requested output mode and returns exit code 2.
+pub(crate) fn cli_error(mode: OutputMode, msg: &str) -> i32 {
+    use crate::fs_util::sanitize_terminal_text;
+    use crate::json::JsonValue;
+
+    let msg = sanitize_terminal_text(msg);
+    match mode {
+        OutputMode::Json => {
+            let err = JsonValue::from_pairs(vec![
+                ("status", JsonValue::String("error".to_owned())),
+                ("exit_code", JsonValue::Integer(2)),
+                ("error", JsonValue::String(msg)),
+            ]);
+            println!("{}", err.to_pretty_string());
+        }
+        OutputMode::Human => eprintln!("Error: {msg}"),
+    }
+    2
+}
+
 pub fn push_csv(target: &mut Vec<String>, csv: &str) {
     for part in csv.split(',') {
         let trimmed = part.trim();

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::cli::{ApplyMode, ArgCursor, OutputMode};
+use crate::cli::{ApplyMode, ArgCursor, OutputMode, cli_error, required_value};
 use crate::fs_util::{
     dir_size_bytes, head_chars, probe_command, resolve_cwd, run_command_with_timeout,
 };
@@ -251,28 +251,51 @@ impl CleanReport {
     }
 }
 
+const USAGE: &str =
+    "Usage: ohmyrust clean [--cwd <dir>] [--min-mb <n>] [--dry-run|--apply] [--json]";
+
 pub fn run_cli(args: &[String]) -> i32 {
     let mut cwd_arg: Option<PathBuf> = None;
     let mut apply = ApplyMode::DryRun;
     let mut mode = OutputMode::Human;
     let mut min_mb = 0.0_f64;
-
     let mut cur = ArgCursor::new(args);
     while let Some(arg) = cur.next_arg() {
-        if arg == "--apply" {
+        if arg == "-h" || arg == "--help" {
+            println!("{USAGE}");
+            return 0;
+        } else if arg == "--apply" {
             apply = ApplyMode::Apply;
         } else if arg == "--dry-run" {
             apply = ApplyMode::DryRun;
         } else if arg == "--json" {
             mode = OutputMode::Json;
-        } else if let Some(val) = cur.match_value(arg, "--cwd") {
-            cwd_arg = Some(PathBuf::from(val));
-        } else if let Some(val) = cur.match_value(arg, "--min-mb")
-            && let Ok(v) = val.parse::<f64>()
-            && v.is_finite()
-            && v >= 0.0
-        {
-            min_mb = v;
+        } else {
+            match required_value(&mut cur, arg, "--cwd") {
+                Ok(Some(val)) => {
+                    cwd_arg = Some(PathBuf::from(val));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => return cli_error(mode, &err),
+            }
+            match required_value(&mut cur, arg, "--min-mb") {
+                Ok(Some(val)) => match val.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => {
+                        min_mb = v;
+                        continue;
+                    }
+                    _ => {
+                        return cli_error(
+                            mode,
+                            &format!("--min-mb requires a non-negative number, got '{val}'"),
+                        );
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => return cli_error(mode, &err),
+            }
+            return cli_error(mode, &format!("Unexpected argument '{arg}'"));
         }
     }
 
