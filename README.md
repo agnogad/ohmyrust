@@ -133,6 +133,8 @@ ohmyrust doctor --json --cwd /path/to/rust-project
 
 Checks `rustc`, `cargo`, `rustfmt`, `clippy`, installed ecosystem tools (`kache`, `cargo-gc`, `cargo-steward`, `cargo-hakari`, `blaze`, `relax`, `bacon`, `cargo-nextest`, `cargo-deny`, `cargo-audit`, `cargo-machete`, `cargo-llvm-cov`, `cargo-mutants`, `cargo-careful`, `cargo-kani`, `cargo-geiger`, `cargo-vet`, `cargo-miri`, `cargo-anneal`, `rust-analyzer`, `rust-anything`, `fast-anything`, `mold`, `lld`, `just`) in parallel, `RUSTC_WRAPPER` conflicts, edition, and project config files.
 
+The text report shows detected versions alongside the yes/no status for optional tools. The JSON report continues to include each tool’s `installed` and `version` fields.
+
 ### 3. `init` — Scaffold Lints, `deny.toml`, `justfile`, CI &amp; Linker
 
 ```bash
