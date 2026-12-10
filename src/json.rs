@@ -67,7 +67,7 @@ impl JsonValue {
     }
 }
 
-/// JSON object builder that serializes keys in sorted (`BTreeMap`) order.
+/// JSON object builder that keeps entries in insertion order.
 #[derive(Debug, Clone, Default)]
 pub struct JsonObject {
     entries: Vec<(String, JsonValue)>,
@@ -89,12 +89,30 @@ impl JsonObject {
         }
     }
 
+    /// Converts the builder into a JSON value with keys sorted by its `BTreeMap`.
     pub fn into_value(self) -> JsonValue {
         let mut map = BTreeMap::new();
         for (k, v) in self.entries {
             map.insert(k, v);
         }
         JsonValue::Object(map)
+    }
+
+    /// Serializes this object's keys in insertion order. Replacing a key keeps
+    /// its original position. Nested objects retain `JsonValue`'s sorted order.
+    ///
+    /// ```
+    /// use ohmyrust::json::{JsonObject, JsonValue};
+    ///
+    /// let mut object = JsonObject::new();
+    /// object.insert("name", JsonValue::String("example".to_owned()));
+    /// object.insert("enabled", JsonValue::Bool(true));
+    /// assert_eq!(object.to_compact_string(), r#"{"name":"example","enabled":true}"#);
+    /// ```
+    pub fn to_compact_string(&self) -> String {
+        let mut out = String::new();
+        write_compact_object(self.entries.iter().map(|(k, v)| (k, v)), &mut out);
+        out
     }
 }
 
@@ -230,19 +248,24 @@ fn write_compact(value: &JsonValue, out: &mut String) {
             }
             out.push(']');
         }
-        JsonValue::Object(map) => {
-            out.push('{');
-            for (idx, (k, v)) in map.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                out.push_str(&escape_json_string(k));
-                out.push(':');
-                write_compact(v, out);
-            }
-            out.push('}');
-        }
+        JsonValue::Object(map) => write_compact_object(map, out),
     }
+}
+
+fn write_compact_object<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
+    out: &mut String,
+) {
+    out.push('{');
+    for (idx, (key, value)) in entries.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&escape_json_string(key));
+        out.push(':');
+        write_compact(value, out);
+    }
+    out.push('}');
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,6 +577,36 @@ pub fn parse_json(input: &str) -> Result<JsonValue, JsonParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_object_preserves_insertion_order_on_overwrite() {
+        let mut object = JsonObject::new();
+        object.insert("z", JsonValue::Integer(1));
+        object.insert("a", JsonValue::Bool(true));
+        object.insert("z", JsonValue::Integer(2));
+
+        assert_eq!(object.to_compact_string(), r#"{"z":2,"a":true}"#);
+        assert_eq!(
+            object.into_value().to_compact_string(),
+            r#"{"a":true,"z":2}"#
+        );
+    }
+
+    #[test]
+    fn compact_object_uses_standard_json_writers_for_keys_and_values() {
+        assert_eq!(JsonObject::new().to_compact_string(), "{}");
+
+        let nested = JsonValue::from_pairs(vec![
+            ("second", JsonValue::String("line\n".to_owned())),
+            ("first", JsonValue::Null),
+        ]);
+        let mut object = JsonObject::new();
+        object.insert("a\"b", nested);
+
+        let compact = object.to_compact_string();
+        assert_eq!(compact, r#"{"a\"b":{"first":null,"second":"line\n"}}"#);
+        assert_eq!(parse_json(&compact).ok(), Some(object.into_value()));
+    }
 
     #[test]
     fn float_at_2_pow_63_does_not_saturate_to_i64_max() {
