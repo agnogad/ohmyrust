@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::cli::ApplyMode;
 use crate::fs_util::{atomic_write, home_dir, resolve_cwd};
 use crate::json::{JsonValue, parse_json};
+use crate::toml_util::toml_bracket_delta;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpInstallAction {
@@ -245,29 +246,6 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn toml_bracket_delta(line: &str) -> (usize, usize) {
-    let mut opens = 0_usize;
-    let mut closes = 0_usize;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '[' if !in_double && !in_single => opens += 1,
-            ']' if !in_double && !in_single => closes += 1,
-            _ => {}
-        }
-    }
-    (opens, closes)
-}
-
 fn update_codex_toml(
     path: &Path,
     action: McpInstallAction,
@@ -303,7 +281,7 @@ fn update_codex_toml(
             {
                 skipping = false;
             } else {
-                let (opens, closes) = toml_bracket_delta(header_part);
+                let (opens, closes) = toml_bracket_delta(header_part, '[', ']');
                 array_depth = array_depth.saturating_add(opens).saturating_sub(closes);
                 continue;
             }
