@@ -864,6 +864,51 @@ pub async fn async_ok() {}
 }
 
 #[test]
+fn audit_cargo_ignores_brackets_inside_toml_strings() {
+    let tmp = TempGuard(temp_dir("audit-toml-strings"));
+    let cargo_toml = r#"[package]
+name = "ranges"
+version = "0.1.0"
+edition = "2024"
+description = "C# helpers for \"[start, end)\" ranges" # e.g. [0, 10)
+
+[package.metadata.ranges]
+open-brace = '{'
+
+[dependencies]
+openssl = "0.10"
+mylib = { git = "https://example.com/mylib.git", features = [
+    "std",
+] }
+
+[profile.release]
+overflow-checks = false
+"#;
+    fs::write(tmp.0.join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
+
+    let report = run_audit(&AuditOptions {
+        cwd: tmp.0.clone(),
+        strict: StrictMode::Normal,
+        exclude: Vec::new(),
+        rules_filter: Vec::new(),
+        changed_only: false,
+    });
+    let mut findings: Vec<(usize, &str)> = report
+        .findings
+        .iter()
+        .filter(|f| f.file == "Cargo.toml")
+        .map(|f| (f.line, f.rule.as_str()))
+        .collect();
+    findings.sort_unstable();
+    let expected = [
+        (11, "OPENSSL_SYS_DEP"),
+        (12, "UNPINNED_GIT_DEP"),
+        (17, "OVERFLOW_CHECKS_DISABLED"),
+    ];
+    assert_eq!(findings, expected);
+}
+
+#[test]
 fn timings_aggregates_duplicate_crate_units_and_mcp_exposes_new_tools() {
     let html = r#"<script>const UNIT_DATA = [{"name": "serde", "duration": 1.25}, {"name": "serde", "duration": 2.50}, {"name": "syn", "duration": 3.00}];</script>"#;
     let parsed = ohmyrust::timings::parse_timing_html(html);
