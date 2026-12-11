@@ -433,6 +433,43 @@ fn scaffold_creates_all_templates_and_passes_rustfmt_and_audit() {
 }
 
 #[test]
+fn gate_cli_rejects_unknown_skip_steps() {
+    let tmp = TempGuard(temp_dir("gate-unknown-skip"));
+
+    let human = Command::new(ohmyrust_bin())
+        .args(["gate", "--skip", "clipy"])
+        .current_dir(&tmp.0)
+        .output()
+        .expect("run gate");
+    assert_eq!(human.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr.contains("Unknown --skip step \"clipy\""), "{stderr}");
+
+    let json = Command::new(ohmyrust_bin())
+        .args(["gate", "--skip=fmt, clippy", "--skip=test,wat", "--json"])
+        .current_dir(&tmp.0)
+        .output()
+        .expect("run gate");
+    assert_eq!(json.status.code(), Some(2));
+    let actual = ohmyrust::json::parse_json(&String::from_utf8_lossy(&json.stdout))
+        .expect("parse gate error");
+    let expected = ohmyrust::json::parse_json(
+        r#"{"status":"error","exit_code":2,"error":"Unknown --skip step \"wat\""}"#,
+    )
+    .expect("parse expected gate error");
+    assert_eq!(actual, expected);
+
+    let known = Command::new(ohmyrust_bin())
+        .args(["gate", "--skip=deny, machete", "--skip", "fmt"])
+        .current_dir(&tmp.0)
+        .output()
+        .expect("run gate");
+    assert_eq!(known.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&known.stderr);
+    assert!(stderr.contains("No Cargo.toml in"), "{stderr}");
+}
+
+#[test]
 fn gate_fails_without_cargo_toml_and_passes_on_real_zero_dep_binary() {
     let tmp = TempGuard(temp_dir("gate"));
     let missing = run_gate(&GateOptions {
