@@ -811,7 +811,7 @@ fn mutex_across_await_lines(source: &str) -> Vec<usize> {
 fn audit_rule_lines(source: &str, rule: &str) -> Vec<usize> {
     let tmp = TempGuard(temp_dir("audit-async-signature"));
     let path = tmp.0.join("lib.rs");
-    fs::write(&path, source).expect("write lib.rs");
+    assert!(fs::write(&path, source).is_ok(), "write lib.rs");
 
     audit_file(&path, "src/lib.rs")
         .iter()
