@@ -197,7 +197,34 @@ ohmyrust mcp
 
 - `deps`: Parses `Cargo.lock` for duplicate crate versions.
 - `timings`: Parses `cargo build --timings` HTML to aggregate and list the slowest compiled crates (with duplicate-crate `cargo-hakari` hints).
-- `mcp`: Runs a zero-dependency stdio JSON-RPC 2.0 MCP server exposing 12 tools (`ohmyrust_doctor`, `ohmyrust_init`, `ohmyrust_audit`, `ohmyrust_waive`, `ohmyrust_fix`, `ohmyrust_gate`, `ohmyrust_inspect`, `ohmyrust_deps`, `ohmyrust_timings`, `ohmyrust_port`, `ohmyrust_clean`, and `ohmyrust_new`).
+- `mcp`: Runs a zero-dependency stdio JSON-RPC 2.0 MCP server. Use `tools/list` to discover the available tools.
+
+### 9. `investigate`, `prescribe` &amp; `improve` — Review an Audit Finding
+
+From a Rust project's root, collect evidence, then use a `case_id` from the
+report to review a proposed change and its acceptance criteria:
+
+```bash
+ohmyrust investigate --save --json
+# Replace CASE_ID below with a case_id from the report.
+ohmyrust prescribe --case CASE_ID --json
+ohmyrust improve --case CASE_ID --plan --json
+```
+
+- `investigate` is read-only unless you pass `--save`, which replaces
+  `.ohmyrust/cases.json` with the selected cases. Narrow the report with
+  `--rule` or `--finding`; use `--scope all` to include non-production findings.
+- `prescribe` ranks current findings without writing to the project. It can
+  also read review notes with `--diagnoses FILE.json`.
+- `improve --plan` does not edit sources. After an approved manual change,
+  `improve --case CASE_ID --verify --json` compares current findings to the
+  saved snapshot and writes an improvement receipt. Run the acceptance tests
+  separately; clearing an audit finding is not proof that behavior is correct.
+
+The corresponding MCP tools are `ohmyrust_investigate`,
+`ohmyrust_prescribe`, and `ohmyrust_improve`. See the
+[workflow reference](skills/ohmyrust/references/investigate-prescribe.md)
+for the diagnosis format and details on reading the results.
 
 ---
 
