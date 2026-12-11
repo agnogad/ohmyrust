@@ -804,6 +804,328 @@ fn mcp_install_supports_all_harnesses_and_preserves_existing_configs() {
     assert!(!codex_after.contains("[mcp_servers.ohmyrust]"));
 }
 
+fn mutex_across_await_lines(source: &str) -> Vec<usize> {
+    audit_rule_lines(source, "MUTEX_ACROSS_AWAIT")
+}
+
+fn audit_rule_lines(source: &str, rule: &str) -> Vec<usize> {
+    let tmp = TempGuard(temp_dir("audit-async-signature"));
+    let path = tmp.0.join("lib.rs");
+    assert!(fs::write(&path, source).is_ok(), "write lib.rs");
+
+    audit_file(&path, "src/lib.rs")
+        .iter()
+        .filter(|finding| finding.rule == rule)
+        .map(|finding| finding.line)
+        .collect()
+}
+
+#[test]
+fn audit_distinguishes_async_signatures_from_function_bodies() {
+    let source = r#"pub trait Bound<T, const N: usize> {}
+
+pub async fn plain() {
+    let _lock = std::sync::Mutex::new(());
+} pub async fn next() {
+    let _lock = std::sync::Mutex::new(());
+}
+
+pub async fn const_generic<
+    T: Bound<Option<Result<(), ()>>, {
+        if 1 < 2 { 3 } else { 4 }
+    }>,
+>()
+{
+    let _lock = std::sync::Mutex::new(());
+}
+
+pub async fn parameter_array(_values: [u8; { let n = 1; n + 1 }])
+{
+    let _lock = std::sync::Mutex::new(());
+}
+
+pub async fn where_clause<T>() -> [(); 1 << 2]
+where
+    T: Bound<fn() -> Result<(), ()>, { 1 + 1 }>,
+{
+    {
+        let _lock = std::sync::Mutex::new(());
+    }
+    let _lock = std::sync::RwLock::new(());
+    [(); 4]
+}
+
+pub fn sync_control() {
+    let _lock = std::sync::Mutex::new(());
+}
+"#;
+    assert_eq!(mutex_across_await_lines(source), [4, 6, 15, 20, 28, 30]);
+}
+
+#[test]
+fn audit_starts_async_signature_at_async_keyword() {
+    let source = r#"const _: bool = 1 < 2; pub async fn compare_prefix() {
+    let _lock = std::sync::Mutex::new(());
+}
+
+pub fn sync_control() {
+    let _lock = std::sync::Mutex::new(());
+}
+
+pub fn sync_prefix() { let _lock = std::sync::Mutex::new(()); } pub async fn empty() {}
+pub async fn also_empty() {} pub fn sync_suffix() { let _lock = std::sync::RwLock::new(()); }
+
+pub async unsafe extern "Rust" fn qualified() { let _lock = std::sync::RwLock::new(()); }
+"#;
+    assert_eq!(mutex_across_await_lines(source), [2, 12]);
+}
+
+#[test]
+fn audit_skips_mutex_type_queries_in_async_where_clauses() {
+    let source = r#"pub async fn where_signature_only() where
+    [(); {
+        let n = 1;
+        n + 1
+    }]: Sized,
+    [(); std::mem::size_of::<std::sync::Mutex<()>>()]: Sized,
+{
+    std::future::ready(()).await;
+}
+
+pub async fn inline_signature() where [(); std::mem::size_of::<std::sync::RwLock<()>>()]: Sized { std::future::ready(()).await; }
+pub async fn inline_body() { let _lock = std::sync::RwLock::new(()); }
+"#;
+    assert_eq!(mutex_across_await_lines(source), [12]);
+}
+
+#[test]
+fn audit_finds_async_body_after_braced_where_macros() {
+    let source = r#"macro_rules! as_array {
+    ($n:expr) => { [(); $n] };
+}
+
+pub async fn braced_where_macros()
+where
+    as_array! {
+        { let count = 2; count + 1 }
+    }: Sized,
+    as_array!
+    {
+        std::mem::size_of::<std::sync::RwLock<()>>()
+    }: Sized,
+{
+    let lock = std::sync::Mutex::new(());
+    let guard = lock.lock().unwrap();
+    std::future::ready(()).await;
+    drop(guard);
+}
+
+pub async fn diverges() -> ! {
+    let _lock = std::sync::Mutex::new(());
+    loop { std::future::pending::<()>().await; }
+}
+"#;
+    assert_eq!(mutex_across_await_lines(source), [15, 22]);
+}
+
+#[test]
+fn audit_bounds_incomplete_async_signatures_to_their_macro_arguments() {
+    let source = r#"#[doc = stringify! { async fn example() }]
+pub fn sync() {
+    let _lock = std::sync::Mutex::new(());
+}
+
+#[doc = stringify! {
+    async fn <
+}] pub async fn real() {
+    let lock = std::sync::Mutex::new(());
+    let guard = lock.lock().unwrap();
+    std::future::ready(()).await;
+    drop(guard);
+}
+
+macro_rules! emit_second {
+    ($ignored:tt $item:item) => { $item };
+}
+emit_second! {
+    (async fn <) pub async fn parens() { let _lock = std::sync::RwLock::new(()); }
+}
+emit_second! {
+    [async fn <] pub async fn brackets() { let _lock = std::sync::Mutex::new(()); }
+}
+
+pub fn excerpt() -> &'static str { stringify! { async fn } }
+pub fn after_excerpt() { let _lock = std::sync::RwLock::new(()); }
+"#;
+    assert_eq!(mutex_across_await_lines(source), [9, 19, 22]);
+}
+
+#[test]
+fn audit_recognizes_rust_whitespace_in_async_signatures() {
+    // LF is a physical line boundary in audit_file and is tested at the keyword matcher.
+    for space in [
+        '\t', '\x0b', '\x0c', '\r', ' ', '\u{85}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}',
+    ] {
+        let source = format!(
+            r#"macro_rules! ty {{ () => {{ () }}; }}
+pub async{space}fn plain() {{ let _lock = std::sync::Mutex::new(()); }}
+pub async{space}unsafe{space}extern{space}"Rust"{space}fn qualified() -> ty!{space}{{}} {{
+    let _lock = std::sync::RwLock::new(());
+}}
+"#
+        );
+        assert_eq!(
+            mutex_across_await_lines(&source),
+            [2, 4],
+            "U+{:04X}",
+            u32::from(space)
+        );
+    }
+}
+
+#[test]
+fn audit_reports_borrowed_locks_at_the_parameter_type() {
+    let source = r#"pub async fn update(lock: &std::sync::Mutex<u32>) {
+    let mut guard = lock.r#lock().unwrap();
+    std::future::ready(()).await;
+    *guard += 1;
+}
+pub async fn read<'a>(
+    unused: &std::sync::Mutex<u32>,
+    (lock): &'a (
+        std::sync::RwLock<u32>),
+) where [(); { let n = 1; n }]: Sized,
+{
+    let guard = lock.read().unwrap();
+    std::future::ready(()).await;
+    drop(guard);
+}
+pub trait Decl { async fn read(lock: &std::sync::Mutex<u32>); }
+pub async fn no_lock(n: [(); std::mem::size_of::<std::sync::Mutex<()>>()]) {
+    std::future::ready(n).await;
+}
+pub async fn aliased(
+    status: &std::sync::Mutex<u8>,
+    shared: &std::sync::RwLock<u8>,
+) {
+    let _ = status.is_poisoned();
+    let alias = &*shared;
+    let guard = alias.read().unwrap();
+    std::future::ready(()).await;
+    drop(guard);
+}
+pub async fn test_only(lock: &std::sync::Mutex<u8>) {
+    #[cfg(test)]
+    {
+        let guard = lock.lock().unwrap();
+        std::future::ready(()).await;
+        drop(guard);
+    }
+    std::future::ready(()).await;
+}
+fn take(lock: &std::sync::Mutex<u8>) -> std::sync::MutexGuard<'_, u8> {
+    lock.lock().unwrap()
+}
+pub async fn forwarded(r#lock: &std::sync::Mutex<u8>) {
+    let guard = take(lock);
+    std::future::ready(()).await;
+    drop(guard);
+}
+"#;
+    assert_eq!(mutex_across_await_lines(source), [1, 9, 22, 42]);
+}
+
+#[test]
+fn audit_finds_nested_methods_inside_async_signatures() {
+    let source = r#"pub trait Action { async fn run(); }
+pub struct Job;
+pub async fn outer()
+where [(); {
+    impl Action for Job {
+        async fn run() {
+            let lock = std::sync::Mutex::new(());
+            let guard = lock.lock().unwrap();
+            std::future::ready(()).await;
+            drop(guard);
+        }
+    }
+    1
+}]: Sized,
+{
+    Job::run().await;
+    let _lock = std::sync::RwLock::new(());
+}
+"#;
+    assert_eq!(mutex_across_await_lines(source), [7, 17]);
+}
+
+#[test]
+fn audit_restores_outer_body_after_local_function_items() {
+    let source = r#"pub async fn outer(unused: &std::sync::Mutex<()>) {
+    async fn inner()
+    where [(); std::mem::size_of::<std::sync::Mutex<()>>()]: Sized,
+    {}
+    fn sync(unused: &std::sync::RwLock<()>) {
+        let _guard = unused.read();
+        let _lock = std::sync::Mutex::new(());
+    }
+    inner().await;
+    let _lock = std::sync::RwLock::new(());
+}
+"#;
+    assert_eq!(mutex_across_await_lines(source), [10]);
+}
+
+#[test]
+fn audit_recognizes_comments_and_macro_qualifiers_on_async_functions() {
+    let qualified = r#"pub async unsafe/* ABI */extern "Rust" fn work() {
+    let _lock = std::sync::RwLock::new(());
+    std::thread::sleep(std::time::Duration::ZERO);
+}"#;
+    let generated = r#"macro_rules! task {
+    ($($qual:tt)*) => {
+        pub async $($qual)* fn work() {
+            let _lock = std::sync::Mutex::new(());
+            std::thread::sleep(std::time::Duration::ZERO);
+        }
+    }
+}
+task!(unsafe extern "Rust");
+"#;
+    let spliced = r#"macro_rules! task {
+    ($qual:ident, $name:ident, $params:tt) => {
+        pub async $qual fn $name $params {
+            let _lock = std::sync::Mutex::new(());
+            std::thread::sleep(std::time::Duration::ZERO);
+        }
+    }
+}
+task!(unsafe, work, ());
+"#;
+    for (source, lock, sleep) in [(qualified, 2, 3), (generated, 4, 5), (spliced, 4, 5)] {
+        assert_eq!(mutex_across_await_lines(source), [lock]);
+        assert_eq!(audit_rule_lines(source, "BLOCKING_IN_ASYNC_FILE"), [sleep]);
+    }
+}
+
+#[test]
+fn audit_recovers_real_items_after_incomplete_macro_signatures() {
+    let source = r#"macro_rules! second {
+    (async fn <, $item:item) => { $item };
+    (async fn stub<T, $item:item) => { $item };
+}
+second! {
+    async fn <,
+    pub async fn worker() {
+        let _lock = std::sync::Mutex::new(());
+    }
+}
+second! { async fn stub<T, pub async fn another() { let _lock = std::sync::RwLock::new(()); } }
+pub fn sync() { let _lock = std::sync::RwLock::new(()); }
+"#;
+    assert_eq!(mutex_across_await_lines(source), [8, 11]);
+}
+
 #[test]
 fn audit_handles_multiline_signatures_and_sync_mutex_in_async_file() {
     let tmp = TempGuard(temp_dir("audit-multiline"));

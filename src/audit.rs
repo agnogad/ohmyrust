@@ -6,6 +6,7 @@ use crate::audit_anti_cheat::{
     check_broad_allow, check_trivial_attr_reason, collect_changed_rel_paths,
     extract_reason_literal, has_inline_waiver, inspect_safety_comment, is_trivial_reason,
 };
+use crate::audit_async::AsyncFunctions;
 use crate::audit_cargo::{
     audit_cargo_tomls, has_unbounded_channel, is_waived, load_waivers_with_findings,
 };
@@ -16,7 +17,7 @@ use crate::audit_rules::{
 use crate::audit_scope::{Scope, classify_path};
 use crate::audit_strip::{
     contains_word, count_clone_calls, has_hardcoded_secret, has_macro_call, has_method_call,
-    strip_comments_and_strings,
+    strip_with_comment_boundaries,
 };
 use crate::cli::StrictMode;
 use crate::fs_util::resolve_cwd;
@@ -197,22 +198,76 @@ fn audit_file_with_inline(file_path: &Path, rel_path: &str) -> (Vec<Finding>, us
     (kept, inline_waived, line_count, production_lines)
 }
 
+#[derive(Clone, Copy)]
+struct LineScope {
+    before_attribute: Scope,
+    code: Scope,
+}
+
+fn line_scopes(stripped: &[String], path_scope: Scope) -> Vec<LineScope> {
+    let file_is_test = path_scope == Scope::Test;
+    let mut cfg_test_pending = false;
+    let mut cfg_test_active = false;
+    let mut cfg_test_depth = 0_i32;
+    stripped
+        .iter()
+        .map(|code| {
+            let code_trimmed = code.trim();
+            let is_test_attribute = code_trimmed.starts_with("#[cfg(test)]")
+                || code_trimmed.starts_with("#[cfg(all(test")
+                || code_trimmed.starts_with("#[test]")
+                || code_trimmed.starts_with("#[tokio::test")
+                || code_trimmed.starts_with("#[async_std::test");
+            let in_test_pre = file_is_test || cfg_test_active || cfg_test_pending;
+            if is_test_attribute {
+                cfg_test_pending = true;
+            }
+
+            let in_test = file_is_test || cfg_test_active || cfg_test_pending;
+
+            if cfg_test_pending || cfg_test_active {
+                let mut saw_brace = false;
+                for ch in code.chars() {
+                    if ch == '{' {
+                        cfg_test_depth += 1;
+                        cfg_test_active = true;
+                        cfg_test_pending = false;
+                        saw_brace = true;
+                    } else if ch == '}' {
+                        cfg_test_depth -= 1;
+                    }
+                }
+                if cfg_test_pending && !saw_brace && code_trimmed.ends_with(';') {
+                    cfg_test_pending = false;
+                }
+                if cfg_test_active && cfg_test_depth <= 0 {
+                    cfg_test_active = false;
+                    cfg_test_depth = 0;
+                }
+            }
+            LineScope {
+                before_attribute: if in_test_pre { Scope::Test } else { path_scope },
+                code: if in_test { Scope::Test } else { path_scope },
+            }
+        })
+        .collect()
+}
+
 fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
-    let stripped = strip_comments_and_strings(lines);
+    let mut comment_boundaries = Vec::new();
+    let stripped = strip_with_comment_boundaries(lines, |line, column| {
+        comment_boundaries.push((line, column));
+    });
     let mut findings = Vec::new();
 
     let path_scope = classify_path(rel_path);
-    let file_is_test = path_scope == Scope::Test;
     let is_lib_rs = rel_path == "src/lib.rs" || rel_path.ends_with("/src/lib.rs");
-    let mut has_prod_async_fn = false;
     let mut blocking_candidates: Vec<(usize, Scope)> = Vec::new();
 
-    let mut cfg_test_pending = false;
-    let mut cfg_test_active = false;
-    let mut cfg_test_depth: i32 = 0;
-    let mut async_fn_pending = false;
-    let mut async_fn_active = false;
-    let mut async_fn_depth: i32 = 0;
+    let scopes = line_scopes(&stripped, path_scope);
+    let async_functions = AsyncFunctions::scan(&stripped, &comment_boundaries, |line| {
+        scopes[line].code.is_production_code()
+    });
     let mut prod_clone_count: usize = 0;
     let mut production_lines = 0_usize;
 
@@ -220,23 +275,20 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
         let line_num = idx + 1;
         let code = &stripped[idx];
         let code_trimmed = code.trim();
-        let is_test_attribute = code_trimmed.starts_with("#[cfg(test)]")
-            || code_trimmed.starts_with("#[cfg(all(test")
-            || code_trimmed.starts_with("#[test]")
-            || code_trimmed.starts_with("#[tokio::test")
-            || code_trimmed.starts_with("#[async_std::test");
-        let in_test_pre = file_is_test || cfg_test_active || cfg_test_pending;
-        let mut finding_scope = if in_test_pre { Scope::Test } else { path_scope };
-        if path_scope == Scope::Production && !in_test_pre && !is_test_attribute {
+        let LineScope {
+            before_attribute,
+            code: finding_scope,
+        } = scopes[idx];
+        if finding_scope == Scope::Production {
             production_lines += 1;
         }
-        if !in_test_pre && has_hardcoded_secret(raw_line) {
+        if before_attribute != Scope::Test && has_hardcoded_secret(raw_line) {
             findings.push(Finding {
                 rule: "HARDCODED_SECRET".to_owned(),
                 severity: Severity::Error,
                 file: rel_path.to_owned(),
                 line: line_num,
-                scope: finding_scope,
+                scope: before_attribute,
                 message: "Potential hardcoded secret/private key detected; load from environment or secret manager.".to_owned(),
             });
         }
@@ -250,7 +302,7 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
                     severity: Severity::Error,
                     file: rel_path.to_owned(),
                     line: line_num,
-                    scope: finding_scope,
+                    scope: before_attribute,
                     message: format!(
                         "Inline waiver reason \"{reason}\" is trivial; explain the invariant or constraint (>= 12 chars)."
                     ),
@@ -259,63 +311,6 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
         }
         if code_trimmed.is_empty() {
             continue;
-        }
-
-        if is_test_attribute {
-            cfg_test_pending = true;
-        }
-
-        let in_test = file_is_test || cfg_test_active || cfg_test_pending;
-
-        if cfg_test_pending || cfg_test_active {
-            let mut saw_brace = false;
-            for ch in code.chars() {
-                if ch == '{' {
-                    cfg_test_depth += 1;
-                    cfg_test_active = true;
-                    cfg_test_pending = false;
-                    saw_brace = true;
-                } else if ch == '}' {
-                    cfg_test_depth -= 1;
-                }
-            }
-            if cfg_test_pending && !saw_brace && code_trimmed.ends_with(';') {
-                cfg_test_pending = false;
-            }
-            if cfg_test_active && cfg_test_depth <= 0 {
-                cfg_test_active = false;
-                cfg_test_depth = 0;
-            }
-        }
-        finding_scope = if in_test { Scope::Test } else { path_scope };
-
-        if finding_scope.is_production_code()
-            && contains_word(code, "async")
-            && contains_word(code, "fn")
-        {
-            async_fn_pending = true;
-            has_prod_async_fn = true;
-        }
-        let in_async_fn = async_fn_active || async_fn_pending;
-        if async_fn_pending || async_fn_active {
-            let mut saw_brace = false;
-            for ch in code.chars() {
-                if ch == '{' {
-                    async_fn_depth += 1;
-                    async_fn_active = true;
-                    async_fn_pending = false;
-                    saw_brace = true;
-                } else if ch == '}' {
-                    async_fn_depth -= 1;
-                }
-            }
-            if async_fn_pending && !saw_brace && code_trimmed.ends_with(';') {
-                async_fn_pending = false;
-            }
-            if async_fn_active && async_fn_depth <= 0 {
-                async_fn_active = false;
-                async_fn_depth = 0;
-            }
         }
 
         if finding_scope.is_production_code() {
@@ -467,10 +462,7 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
             blocking_candidates.push((line_num, finding_scope));
         }
 
-        if finding_scope.is_production_code()
-            && in_async_fn
-            && (code.contains("std::sync::Mutex") || code.contains("std::sync::RwLock"))
-        {
+        if async_functions.lock_lines.contains(&idx) {
             findings.push(Finding {
                 rule: "MUTEX_ACROSS_AWAIT".to_owned(),
                 severity: Severity::Error,
@@ -537,7 +529,7 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
         }
     }
 
-    if has_prod_async_fn {
+    if async_functions.has_async_fn {
         for (line_num, finding_scope) in blocking_candidates {
             findings.push(Finding {
                 rule: "BLOCKING_IN_ASYNC_FILE".to_owned(),
