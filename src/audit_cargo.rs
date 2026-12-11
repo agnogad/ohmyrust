@@ -6,6 +6,7 @@ use crate::audit_anti_cheat::is_trivial_reason;
 use crate::audit_scope::{Scope, classify_path};
 use crate::audit_strip::{contains_word, is_ident_byte};
 use crate::json::{JsonValue, parse_json};
+use crate::toml_util::toml_bracket_delta;
 
 pub(crate) fn has_unbounded_channel(code: &str) -> bool {
     let bytes = code.as_bytes();
@@ -269,25 +270,24 @@ pub(crate) fn audit_cargo_tomls(cwd: &Path, exclude: &[String]) -> Vec<Finding> 
             }
             let start_line = idx + 1;
             let mut block = trimmed.to_owned();
-            let mut brace_depth = trimmed
-                .matches('{')
-                .count()
-                .saturating_sub(trimmed.matches('}').count())
-                + trimmed
-                    .matches('[')
-                    .count()
-                    .saturating_sub(trimmed.matches(']').count());
+            let (open_braces, close_braces) = toml_bracket_delta(trimmed, '{', '}');
+            let (open_brackets, close_brackets) = toml_bracket_delta(trimmed, '[', ']');
+            let mut brace_depth = open_braces.saturating_sub(close_braces)
+                + open_brackets.saturating_sub(close_brackets);
             while brace_depth > 0 && idx + 1 < raw_lines.len() {
                 idx += 1;
                 let next_trimmed = strip_toml_inline_comment(raw_lines[idx]).trim();
                 if !next_trimmed.is_empty() {
                     block.push(' ');
                     block.push_str(next_trimmed);
+                    let (open_braces, close_braces) = toml_bracket_delta(next_trimmed, '{', '}');
+                    let (open_brackets, close_brackets) =
+                        toml_bracket_delta(next_trimmed, '[', ']');
                     brace_depth = brace_depth
-                        .saturating_add(next_trimmed.matches('{').count())
-                        .saturating_sub(next_trimmed.matches('}').count())
-                        .saturating_add(next_trimmed.matches('[').count())
-                        .saturating_sub(next_trimmed.matches(']').count());
+                        .saturating_add(open_braces)
+                        .saturating_sub(close_braces)
+                        .saturating_add(open_brackets)
+                        .saturating_sub(close_brackets);
                 }
             }
 

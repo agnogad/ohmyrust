@@ -27,6 +27,7 @@ pub mod prescribe;
 pub mod receipt;
 pub mod scaffold;
 pub mod timings;
+mod toml_util;
 pub mod waive;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
