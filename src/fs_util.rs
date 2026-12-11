@@ -375,6 +375,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalize_path_removes_dot_and_resolves_parents() {
+        for (input, expected) in [
+            ("", "."),
+            ("./dir/..", "."),
+            ("a/../..", ".."),
+            ("../one/../two/.", "../two"),
+            ("a//b/../c/", "a/c"),
+        ] {
+            assert_eq!(normalize_path(Path::new(input)), PathBuf::from(expected));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_path_keeps_the_root_when_parents_exhaust_components() {
+        assert_eq!(normalize_path(Path::new("/a/../..")), PathBuf::from("/"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_path_distinguishes_drive_relative_and_rooted_paths() {
+        for (input, expected) in [
+            (r"C:a\..", r"C:"),
+            (r"C:a\..\..\logs", r"C:..\logs"),
+            (r"C:\a\..\..\logs", r"C:\logs"),
+        ] {
+            assert_eq!(normalize_path(Path::new(input)), PathBuf::from(expected));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_concurrent_replacements_leave_one_complete_payload() {
+        use std::sync::Barrier;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                drop(fs::remove_dir_all(&self.0));
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ohmyrust-atomic-write-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dir = TempDir(dir);
+        let path = dir.0.join("output");
+        let payloads: Vec<_> = (0_u8..8).map(|byte| vec![byte; 16 * 1024]).collect();
+        let barrier = Barrier::new(payloads.len());
+
+        thread::scope(|scope| {
+            let writers: Vec<_> = payloads
+                .iter()
+                .map(|payload| {
+                    let path = &path;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        atomic_write(path, payload)
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap().unwrap();
+            }
+        });
+
+        assert!(payloads.contains(&fs::read(&path).unwrap()));
+        let entries = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [path.file_name().unwrap()]);
+    }
+
+    #[test]
     fn sanitize_strips_ansi_and_bidi() {
         let raw = "\x1b[31mwarn\x1b[0m\x1b]0;title\x07\u{202E}txt\r";
         assert_eq!(sanitize_terminal_text(raw), "warntxt ");

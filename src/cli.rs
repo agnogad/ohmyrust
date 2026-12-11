@@ -157,7 +157,59 @@ pub fn push_csv(target: &mut Vec<String>, csv: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArgCursor, push_csv};
+    use super::{ArgCursor, case_command_output, push_csv, required_value};
+    use crate::json::JsonValue;
+
+    #[test]
+    fn required_value_parses_nonempty_values_without_consuming_the_next_flag() {
+        for (input, expected) in [
+            (&["--cwd", "project", "--json"][..], Ok(Some("project"))),
+            (&["--cwd=project", "--json"][..], Ok(Some("project"))),
+            (&["--cwd=", "--json"][..], Err("--cwd requires a value")),
+            (&["--cwd", "--json"][..], Err("--cwd requires a value")),
+            (&["--cwd-extra=project", "--json"][..], Ok(None)),
+        ] {
+            let args: Vec<_> = input.iter().map(|arg| (*arg).to_owned()).collect();
+            let mut cur = ArgCursor::new(&args);
+            let arg = cur.next_arg().expect("test case includes an option");
+            assert_eq!(
+                required_value(&mut cur, arg, "--cwd"),
+                expected.map_err(str::to_owned)
+            );
+            assert_eq!(cur.next_arg(), Some("--json"));
+        }
+
+        let mut cur = ArgCursor::new(&[]);
+        assert_eq!(
+            required_value(&mut cur, "--cwd", "--cwd"),
+            Err("--cwd requires a value".to_owned())
+        );
+    }
+
+    #[test]
+    fn case_command_help_skips_the_handler() {
+        for input in [&["-h"][..], &["--json", "--help"][..]] {
+            let args: Vec<_> = input.iter().map(|arg| (*arg).to_owned()).collect();
+            let status = case_command_output(&args, "Usage: example", |_| {
+                Err("help unexpectedly ran the handler".to_owned())
+            });
+            assert_eq!(status, 0);
+        }
+    }
+
+    #[test]
+    fn case_command_output_preserves_handler_status_and_maps_errors() {
+        for args in [Vec::new(), vec!["--json".to_owned()]] {
+            let success = case_command_output(&args, "Usage: example", |received| {
+                assert_eq!(received, args);
+                Ok((JsonValue::Null, "example result".to_owned(), 7))
+            });
+            assert_eq!(success, 7);
+            let error =
+                case_command_output(&args, "Usage: example", |_| Err("example error".to_owned()));
+            assert_eq!(error, 2);
+        }
+    }
 
     #[test]
     fn arg_cursor_handles_split_and_equals_flags() {
