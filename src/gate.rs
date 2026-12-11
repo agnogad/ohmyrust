@@ -652,6 +652,25 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     }
 
+    // Accept only names already recognized by the gate runner, including its audit alias.
+    const SKIP_STEPS: &[&str] = &[
+        "static_audit",
+        "audit",
+        "fmt",
+        "clippy",
+        "test",
+        "nextest",
+        "doctest",
+        "deny",
+        "machete",
+        "unsafe_verify",
+    ];
+    let cli_err = cli_err.or_else(|| {
+        skip.iter()
+            .find(|name| !SKIP_STEPS.contains(&name.as_str()))
+            .map(|name| format!("Unknown --skip step {name:?}"))
+    });
+
     if let Some(err) = cli_err {
         if mode == OutputMode::Json {
             let val = JsonValue::from_pairs(vec![
