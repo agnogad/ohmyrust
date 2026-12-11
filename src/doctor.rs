@@ -40,6 +40,39 @@ impl ToolStatus {
     }
 }
 
+// Render only a short version token, not a tool's arbitrary output line.
+fn version_token(output: &str) -> Option<&str> {
+    output.split_ascii_whitespace().find(|token| {
+        let version = token.strip_prefix('v').unwrap_or(token);
+        let (number, suffix) = match version.split_once(['-', '+']) {
+            Some((_, "")) => return false,
+            Some(pair) => pair,
+            None => (version, ""),
+        };
+        token.len() <= 64
+            && number.contains('.')
+            && number
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+    })
+}
+
+fn format_optional_tool(name: &str, info: &ToolStatus) -> String {
+    if !info.installed {
+        return format!("{name}=no");
+    }
+    // Relax is probed with --help, so its first line isn't a version probe.
+    if name != "relax"
+        && let Some(version) = info.version.as_deref().and_then(version_token)
+    {
+        return format!("{name}=yes ({version})");
+    }
+    format!("{name}=yes")
+}
+
 #[derive(Debug, Clone)]
 pub struct WrapperSource {
     pub source: String,
@@ -672,7 +705,7 @@ impl DoctorReport {
         for (group, tools) in &self.tooling {
             let summary: Vec<String> = tools
                 .iter()
-                .map(|(k, v)| format!("{k}={}", if v.installed { "yes" } else { "no" }))
+                .map(|(name, info)| format_optional_tool(name, info))
                 .collect();
             lines.push(format!("  - {group}: {}", summary.join(", ")));
         }
@@ -726,6 +759,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     report.exit_code
 }
+
+#[cfg(test)]
+mod version_tests;
 
 #[cfg(test)]
 mod tests {
