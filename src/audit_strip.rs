@@ -4,6 +4,13 @@ pub fn is_ident_byte(b: u8) -> bool {
 
 /// Strip comments (`//` and nested `/* ... */`) plus string/char literals per line.
 pub fn strip_comments_and_strings(lines: &[&str]) -> Vec<String> {
+    strip_with_comment_boundaries(lines, |_, _| {})
+}
+
+pub(crate) fn strip_with_comment_boundaries(
+    lines: &[&str],
+    mut block_comment: impl FnMut(usize, usize),
+) -> Vec<String> {
     let mut result = Vec::with_capacity(lines.len());
     let mut block_depth: usize = 0;
     let mut in_string = false;
@@ -67,6 +74,7 @@ pub fn strip_comments_and_strings(lines: &[&str]) -> Vec<String> {
                 break;
             }
             if b == b'/' && next == Some(b'*') {
+                block_comment(result.len(), out.len());
                 block_depth += 1;
                 i += 2;
                 continue;

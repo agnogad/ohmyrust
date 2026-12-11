@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod audit;
 mod audit_anti_cheat;
+mod audit_async;
 mod audit_cargo;
 pub mod audit_cli;
 mod audit_rules;
