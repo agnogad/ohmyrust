@@ -452,6 +452,7 @@ fn execute_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> Result<JsonVa
                 scope,
                 context,
                 save: arg_bool(args, "save") == Some(true),
+                output: None,
             })?
             .to_json()
         }

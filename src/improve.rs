@@ -264,6 +264,7 @@ fn current_cases(
         scope: ScopeFilter::All,
         context: 0,
         save: false,
+        output: None,
     })
 }
 

@@ -650,6 +650,7 @@ pub fn run_prescribe(opts: &PrescriptionOptions) -> Result<(JsonValue, String), 
         scope: ScopeFilter::All,
         context: DEFAULT_CONTEXT,
         save: false,
+        output: None,
     })?;
     let diagnoses = opts
         .diagnoses

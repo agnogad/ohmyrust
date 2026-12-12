@@ -43,6 +43,7 @@ pub struct InvestigationOptions {
     pub scope: ScopeFilter,
     pub context: usize,
     pub save: bool,
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -351,11 +352,15 @@ pub fn run_investigate(opts: &InvestigationOptions) -> Result<InvestigationRepor
     {
         return Err(format!("Unknown audit rule: {rule}"));
     }
+    if opts.output.is_some() && !opts.save {
+        return Err("--output requires --save".to_owned());
+    }
     let audit = audit_workspace(&opts.cwd)?;
     let cases = collect_cases(opts, &audit)?;
     let report = InvestigationReport { audit, cases };
     if opts.save {
-        save_json(&report.audit.cwd, CASES_PATH, &report.to_json())?;
+        let output = opts.output.as_deref().unwrap_or(CASES_PATH);
+        save_json(&report.audit.cwd, output, &report.to_json())?;
     }
     Ok(report)
 }
@@ -412,7 +417,7 @@ pub(crate) fn read_json(path: &Path) -> Result<JsonValue, String> {
 pub fn run_cli(args: &[String]) -> i32 {
     case_command_output(
         args,
-        "Usage: ohmyrust investigate [--cwd DIR] [--rule R] [--finding CASE_ID] [--scope production|all] [--context N] [--save] [--json]",
+        "Usage: ohmyrust investigate [--cwd DIR] [--rule R] [--finding CASE_ID] [--scope production|all] [--context N] [--save] [--output PATH] [--json]",
         |args| {
             let mut opts = InvestigationOptions {
                 cwd: PathBuf::from("."),
@@ -421,6 +426,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 scope: ScopeFilter::default(),
                 context: DEFAULT_CONTEXT,
                 save: false,
+                output: None,
             };
             let mut cur = ArgCursor::new(args);
             while let Some(arg) = cur.next_arg() {
@@ -438,6 +444,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                         .map_err(|_| "context must be a non-negative integer".to_owned())?;
                 } else if arg == "--save" {
                     opts.save = true;
+                } else if let Some(v) = required_value(&mut cur, arg, "--output")? {
+                    opts.output = Some(v.to_owned());
                 } else if arg != "--json" {
                     return Err(format!("Unknown investigate option: {arg}"));
                 }
@@ -466,7 +474,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 );
             }
             if opts.save {
-                lines.push(format!("Saved {CASES_PATH}"));
+                let dest = opts.output.as_deref().unwrap_or(CASES_PATH);
+                lines.push(format!("Saved {dest}"));
             }
             Ok((report.to_json(), lines.join("\n"), 0))
         },
