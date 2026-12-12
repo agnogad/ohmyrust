@@ -50,6 +50,57 @@ fn ohmyrust_bin() -> PathBuf {
 }
 
 #[test]
+fn fix_dry_run_counts_unpinned_git_dependency_tables() {
+    let dir = temp_dir("pin-subtables");
+    let _guard = TempGuard(dir.clone());
+    let manifest = r#"[package]
+name = "example"
+version = "0.1.0"
+edition = "2024"
+description = """
+[dependencies.example]
+git = "https://example.invalid/inside-a-description"
+"""
+
+[dependencies.one] # an ordinary dependency
+git = "https://example.invalid/one"
+branch = "main"
+
+[workspace.dependencies."two"]
+git = 'https://example.invalid/two'
+
+[dev-dependencies.pinned]
+git = "https://example.invalid/pinned"
+tag = "v1"
+
+[package.metadata.other]
+git = "https://example.invalid/not-a-dependency"
+"#;
+    let path = dir.join("Cargo.toml");
+    fs::write(&path, manifest).expect("write manifest");
+    let report = run_fix_with_options(&FixOptions {
+        cwd: dir,
+        apply: ApplyMode::DryRun,
+        pin_git: PinGitMode::Pin,
+        resolve_wrapper: None,
+    });
+    let pin = report
+        .steps
+        .iter()
+        .find(|step| step.name == "pin_git")
+        .expect("pin step");
+    assert_eq!(pin.status, "dry_run");
+    assert_eq!(
+        pin.detail,
+        "Would pin 2 git dependency rev(s) in Cargo.toml."
+    );
+    assert_eq!(
+        fs::read_to_string(path).expect("unchanged manifest"),
+        manifest
+    );
+}
+
+#[test]
 fn skill_md_exists_under_500_lines_and_valid_frontmatter() {
     let skill_path = repo_root().join("skills/ohmyrust/SKILL.md");
     let content = fs::read_to_string(skill_path).expect("read SKILL.md");

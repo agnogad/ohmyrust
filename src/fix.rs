@@ -9,6 +9,9 @@ use crate::fs_util::{atomic_write, resolve_cwd, run_command_with_timeout, tail_c
 use crate::init::{HooksMode, InitOptions, plan_init};
 use crate::json::JsonValue;
 
+mod git_subtables;
+use git_subtables::pin_git_subtables;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinGitMode {
     Skip,
@@ -237,6 +240,19 @@ pub(crate) fn pin_git_line_at_revision(line: &str, sha: &str) -> Option<String> 
         .then(|| render_pinned_git_line(line, start, end, sha))
 }
 
+fn git_head(cwd: &Path, url: &str) -> Option<String> {
+    let result = run_command_with_timeout(
+        "git",
+        &["ls-remote", "--", url, "HEAD"],
+        Some(cwd),
+        Duration::from_secs(15),
+    )
+    .ok()?;
+    let sha = result.stdout.split_whitespace().next()?;
+    (result.exit_code == 0 && sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| sha.to_owned())
+}
+
 fn pin_git_dependencies(cwd: &Path, apply: ApplyMode) -> FixStep {
     let cargo_path = cwd.join("Cargo.toml");
     let Ok(content) = fs::read_to_string(&cargo_path) else {
@@ -247,6 +263,11 @@ fn pin_git_dependencies(cwd: &Path, apply: ApplyMode) -> FixStep {
         };
     };
     let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut pinned = 0_usize;
 
     for line in &mut lines {
@@ -267,25 +288,18 @@ fn pin_git_dependencies(cwd: &Path, apply: ApplyMode) -> FixStep {
                 pinned += 1;
                 continue;
             }
-            if let Ok(res) = run_command_with_timeout(
-                "git",
-                &["ls-remote", "--", &url, "HEAD"],
-                Some(cwd),
-                Duration::from_secs(15),
-            ) && res.exit_code == 0
-                && let Some(sha) = res.stdout.split_whitespace().next()
-                && sha.len() >= 7
-                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            if let Some(sha) = git_head(cwd, &url)
                 && let code_part = strip_toml_line_comment(line)
                 && let Some(brace_start) = code_part.find('{')
                 && let Some(brace_end) = code_part.rfind('}')
                 && brace_end > brace_start
             {
-                *line = render_pinned_git_line(line, brace_start, brace_end, sha);
+                *line = render_pinned_git_line(line, brace_start, brace_end, &sha);
                 pinned += 1;
             }
         }
     }
+    pinned += pin_git_subtables(cwd, &mut lines, apply, newline);
 
     if pinned == 0 {
         return FixStep {
@@ -296,7 +310,11 @@ fn pin_git_dependencies(cwd: &Path, apply: ApplyMode) -> FixStep {
     }
 
     if apply == ApplyMode::Apply {
-        if let Err(e) = atomic_write(&cargo_path, format!("{}\n", lines.join("\n")).as_bytes()) {
+        let mut updated = lines.join(newline);
+        if content.ends_with('\n') {
+            updated.push_str(newline);
+        }
+        if let Err(e) = atomic_write(&cargo_path, updated.as_bytes()) {
             return FixStep {
                 name: "pin_git".to_owned(),
                 status: "fail".to_owned(),
