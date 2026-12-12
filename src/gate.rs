@@ -201,16 +201,23 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
     let mut gates = Vec::new();
     let is_strict = opts.strict == StrictMode::Strict;
 
-    let audit_report = run_audit(&AuditOptions {
-        cwd: resolve_cwd(Some(&opts.cwd)),
-        strict: opts.strict,
-        exclude: Vec::new(),
-        rules_filter: Vec::new(),
-        changed_only: false,
-    });
-    let audit_score = audit_report.score;
+    // `--skip static_audit` / `--skip audit` means skip the audit entirely,
+    // not just hide its gate step: run_audit walks the whole codebase and can
+    // be the slowest part of `gate` on a large crate.
+    let audit_report = if is_skipped("static_audit") || is_skipped("audit") {
+        None
+    } else {
+        Some(run_audit(&AuditOptions {
+            cwd: resolve_cwd(Some(&opts.cwd)),
+            strict: opts.strict,
+            exclude: Vec::new(),
+            rules_filter: Vec::new(),
+            changed_only: false,
+        }))
+    };
+    let audit_score = audit_report.as_ref().map(|r| r.score);
 
-    if !is_skipped("static_audit") && !is_skipped("audit") {
+    if let Some(audit_report) = &audit_report {
         let audit_failed = audit_report.errors > 0 || (is_strict && audit_report.warnings > 0);
         let output = if audit_failed {
             let lines: Vec<String> = audit_report
@@ -431,7 +438,7 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
         &cwd,
         &gates,
         &opts.skip,
-        audit_report.waived_count,
+        audit_report.as_ref().map_or(0, |r| r.waived_count),
         &metrics,
         &unsafe_verification,
     );
@@ -475,7 +482,7 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
     GateReport {
         status,
         exit_code,
-        score: Some(audit_score),
+        score: audit_score,
         cwd,
         error: None,
         gates,

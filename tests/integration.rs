@@ -1369,6 +1369,75 @@ fn gate_fail_fast_stops_after_static_audit_failure() {
 }
 
 #[test]
+fn gate_skip_audit_skips_the_audit_itself_not_just_its_gate_step() {
+    let tmp = TempGuard(temp_dir("gate-skip-audit"));
+    fs::create_dir_all(tmp.0.join("src")).expect("mkdir src");
+    fs::write(
+        tmp.0.join("Cargo.toml"),
+        "[package]\nname = \"ska\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    // A production `.unwrap()` fails static_audit and gives the report a score.
+    fs::write(
+        tmp.0.join("src/main.rs"),
+        "fn main() { let _ = Some(1).unwrap(); }\n",
+    )
+    .expect("write main.rs");
+
+    // Skip every other gate so this only exercises the audit step itself.
+    let other_steps: Vec<String> = [
+        "fmt", "clippy", "test", "nextest", "doctest", "deny", "machete",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    let report = ohmyrust::gate::run_gate(&ohmyrust::gate::GateOptions {
+        cwd: tmp.0.clone(),
+        strict: StrictMode::Normal,
+        timeout_secs: 30,
+        skip: other_steps.clone(),
+        fail_fast: false,
+        ..Default::default()
+    });
+    assert!(
+        report
+            .gates
+            .iter()
+            .any(|g| g.name == "static_audit" && g.status == "fail"),
+        "static_audit should run and fail on the unwrap: {:?}",
+        report.gates
+    );
+    assert!(
+        report.score.is_some(),
+        "score should be reported once the audit actually ran"
+    );
+
+    let mut skip_audit_too = other_steps;
+    skip_audit_too.push("audit".to_owned());
+    let skipped_report = ohmyrust::gate::run_gate(&ohmyrust::gate::GateOptions {
+        cwd: tmp.0,
+        strict: StrictMode::Normal,
+        timeout_secs: 30,
+        skip: skip_audit_too,
+        fail_fast: false,
+        ..Default::default()
+    });
+    assert!(
+        !skipped_report
+            .gates
+            .iter()
+            .any(|g| g.name == "static_audit"),
+        "static_audit must not run when skipped: {:?}",
+        skipped_report.gates
+    );
+    assert!(
+        skipped_report.score.is_none(),
+        "score must be None, not a value from an audit that never ran"
+    );
+}
+
+#[test]
 fn inline_waiver_and_post_edit_hook_work() {
     let tmp = TempGuard(temp_dir("inline-waiver"));
     fs::create_dir_all(tmp.0.join("src")).expect("mkdir src");
