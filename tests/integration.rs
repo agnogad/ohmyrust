@@ -2058,6 +2058,74 @@ fn regression_fixes_for_mcp_inspect_and_audit_precision() {
 }
 
 #[test]
+fn audit_recognizes_multiline_cfg_test_and_custom_test_attributes() {
+    let tmp = TempGuard(temp_dir("audit-multiline-cfg-test"));
+    let path = tmp.0.join("lib.rs");
+
+    // A `#[cfg(test)]` wrapped onto several lines (as rustfmt does for a long
+    // attribute) must still mark its body as test scope, not production.
+    fs::write(
+        &path,
+        "#[cfg(\n    test\n)]\nmod tests {\n    fn multiline_cfg_test() {\n        let _ = Some(1).unwrap();\n    }\n}\n",
+    )
+    .expect("write multiline cfg(test) fixture");
+    let findings = audit_file(&path, "src/lib.rs");
+    assert!(
+        !findings.iter().any(|f| f.rule == "PROD_UNWRAP"),
+        "a multi-line #[cfg(test)] body must not be scored as production: {findings:?}"
+    );
+
+    // Same for a multi-line `#[cfg(all(test, feature = "x"))]`.
+    fs::write(
+        &path,
+        "#[cfg(all(\n    test,\n    feature = \"x\"\n))]\nmod tests {\n    fn multiline_cfg_all_test() {\n        let _ = Some(1).unwrap();\n    }\n}\n",
+    )
+    .expect("write multiline cfg(all(test)) fixture");
+    let findings = audit_file(&path, "src/lib.rs");
+    assert!(
+        !findings.iter().any(|f| f.rule == "PROD_UNWRAP"),
+        "a multi-line #[cfg(all(test, ...))] body must not be scored as production: {findings:?}"
+    );
+
+    // `#[rstest]` and `#[sqlx::test]` mark a function as a test, not just
+    // `#[test]`/`#[tokio::test]`/`#[async_std::test]`.
+    fs::write(
+        &path,
+        "#[rstest]\nfn rstest_case() {\n    let _ = Some(1).unwrap();\n}\n",
+    )
+    .expect("write rstest fixture");
+    let findings = audit_file(&path, "src/lib.rs");
+    assert!(
+        !findings.iter().any(|f| f.rule == "PROD_UNWRAP"),
+        "a #[rstest] function must be test scope: {findings:?}"
+    );
+
+    fs::write(
+        &path,
+        "#[sqlx::test(fixtures(\"users\"))]\nasync fn sqlx_case() {\n    let _ = Some(1).unwrap();\n}\n",
+    )
+    .expect("write sqlx::test fixture");
+    let findings = audit_file(&path, "src/lib.rs");
+    assert!(
+        !findings.iter().any(|f| f.rule == "PROD_UNWRAP"),
+        "a #[sqlx::test(...)] function must be test scope: {findings:?}"
+    );
+
+    // Regression guard: a multi-line `#[cfg(not(test))]` must stay production
+    // scope; it negates `test` and must not be swept up by the new matching.
+    fs::write(
+        &path,
+        "#[cfg(not(\n    test\n))]\nfn only_outside_tests() {\n    let _ = Some(1).unwrap();\n}\n",
+    )
+    .expect("write multiline cfg(not(test)) fixture");
+    let findings = audit_file(&path, "src/lib.rs");
+    assert!(
+        findings.iter().any(|f| f.rule == "PROD_UNWRAP"),
+        "a multi-line #[cfg(not(test))] body must stay production scope: {findings:?}"
+    );
+}
+
+#[test]
 fn cli_subcommands_share_help_and_unknown_flag_handling() {
     let bin = ohmyrust_bin();
     for sub in ["doctor", "clean", "deps", "port", "timings"] {

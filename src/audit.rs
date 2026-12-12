@@ -211,13 +211,27 @@ fn line_scopes(stripped: &[String], path_scope: Scope) -> Vec<LineScope> {
     let mut cfg_test_depth = 0_i32;
     stripped
         .iter()
-        .map(|code| {
+        .enumerate()
+        .map(|(idx, code)| {
             let code_trimmed = code.trim();
-            let is_test_attribute = code_trimmed.starts_with("#[cfg(test)]")
+            let single_line_test_attribute = code_trimmed.starts_with("#[cfg(test)]")
                 || code_trimmed.starts_with("#[cfg(all(test")
                 || code_trimmed.starts_with("#[test]")
                 || code_trimmed.starts_with("#[tokio::test")
-                || code_trimmed.starts_with("#[async_std::test");
+                || code_trimmed.starts_with("#[async_std::test")
+                || code_trimmed.starts_with("#[rstest]")
+                || code_trimmed.starts_with("#[rstest::rstest]")
+                || code_trimmed.starts_with("#[sqlx::test");
+            // A `#[cfg(...)]` that does not close on this line may still be a
+            // `#[cfg(test)]` / `#[cfg(all(test, ...))]` spread over several lines
+            // (rustfmt wraps long cfg attributes this way). Join forward to the
+            // closing `]` and re-check the same prefixes with whitespace removed.
+            let is_test_attribute = single_line_test_attribute
+                || (code_trimmed.starts_with("#[cfg(") && !code_trimmed.contains(')') && {
+                    let span = collect_multiline_span(stripped, idx, &[']'], 8);
+                    let compact: String = span.chars().filter(|c| !c.is_whitespace()).collect();
+                    compact.starts_with("#[cfg(test)]") || compact.starts_with("#[cfg(all(test")
+                });
             let in_test_pre = file_is_test || cfg_test_active || cfg_test_pending;
             if is_test_attribute {
                 cfg_test_pending = true;
