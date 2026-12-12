@@ -362,10 +362,7 @@ fn investigate_save_supports_custom_output_and_rejects_traversal() {
     let (code, _) = project.call("investigate", &["--save", "--output", "../escape.json"]);
     assert_ne!(code, 0);
 
-    let (code, report) = project.call(
-        "investigate",
-        &["--save", "--output", "custom/cases.json"],
-    );
+    let (code, report) = project.call("investigate", &["--save", "--output", "custom/cases.json"]);
     assert_eq!(code, 0);
     assert_eq!(field(&report, "schema_version"), &JsonValue::Integer(1));
     assert!(project.0.join("custom/cases.json").is_file());

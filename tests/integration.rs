@@ -1416,7 +1416,7 @@ fn gate_skip_audit_skips_the_audit_itself_not_just_its_gate_step() {
     let mut skip_audit_too = other_steps;
     skip_audit_too.push("audit".to_owned());
     let skipped_report = ohmyrust::gate::run_gate(&ohmyrust::gate::GateOptions {
-        cwd: tmp.0,
+        cwd: tmp.0.clone(),
         strict: StrictMode::Normal,
         timeout_secs: 30,
         skip: skip_audit_too,
