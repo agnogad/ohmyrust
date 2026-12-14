@@ -2773,3 +2773,81 @@ fn audit_min_normalized_score_waive_list_remove_and_deps_fail_flags() {
     assert_eq!(ssl_fail.exit_code, 2);
     assert!(ssl_fail.has_openssl_sys);
 }
+
+#[test]
+fn audit_merges_ohmyrustignore_with_cli_exclude() {
+    let tmp = TempGuard(temp_dir("ohmyrustignore"));
+    for dir in ["src", "vendored/gen", "fixtures", "cli_excluded"] {
+        fs::create_dir_all(tmp.0.join(dir)).expect("create dir");
+    }
+    fs::write(
+        tmp.0.join("Cargo.toml"),
+        "[package]\nname = \"ig\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    // The only file that should be scanned.
+    fs::write(
+        tmp.0.join("src/lib.rs"),
+        "pub fn kept() { let _ = Some(1).unwrap(); }\n",
+    )
+    .expect("write lib.rs");
+    for rel in [
+        "vendored/gen/a.rs",
+        "fixtures/b.rs",
+        "src/model.gen.rs",
+        "cli_excluded/c.rs",
+    ] {
+        fs::write(
+            tmp.0.join(rel),
+            "pub fn skipped() { let _ = Some(1).unwrap(); }\n",
+        )
+        .expect("write skipped file");
+    }
+    // Comments/blank lines are ignored, Windows separators normalize,
+    // and a bare glob matches the file name at any depth.
+    fs::write(
+        tmp.0.join(".ohmyrustignore"),
+        "# generated and vendored code\n\nvendored\\gen\n./fixtures/\n*.gen.rs\n../outside\n",
+    )
+    .expect("write .ohmyrustignore");
+
+    let report = run_audit(&AuditOptions {
+        cwd: tmp.0.clone(),
+        strict: StrictMode::Normal,
+        exclude: vec!["cli_excluded".to_owned()],
+        rules_filter: vec!["PROD_UNWRAP".to_owned()],
+        changed_only: false,
+    });
+
+    assert_eq!(report.files_scanned, 1, "findings: {:?}", report.findings);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].file, "src/lib.rs");
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_does_not_follow_ohmyrustignore_symlink_outside_workspace() {
+    let tmp = TempGuard(temp_dir("ohmyrustignore-symlink"));
+    let outside = TempGuard(temp_dir("ohmyrustignore-outside"));
+    fs::create_dir_all(tmp.0.join("src")).expect("create src");
+    fs::write(
+        tmp.0.join("src/lib.rs"),
+        "pub fn kept() { let _ = Some(1).unwrap(); }\n",
+    )
+    .expect("write lib.rs");
+    fs::write(outside.0.join("ignore"), "src\n").expect("write outside ignore");
+    std::os::unix::fs::symlink(outside.0.join("ignore"), tmp.0.join(".ohmyrustignore"))
+        .expect("symlink .ohmyrustignore");
+
+    let report = run_audit(&AuditOptions {
+        cwd: tmp.0.clone(),
+        strict: StrictMode::Normal,
+        exclude: Vec::new(),
+        rules_filter: vec!["PROD_UNWRAP".to_owned()],
+        changed_only: false,
+    });
+
+    // The escaping symlink is ignored, so src/lib.rs is still scanned.
+    assert_eq!(report.files_scanned, 1);
+    assert_eq!(report.findings.len(), 1);
+}

@@ -117,14 +117,161 @@ pub(crate) fn normalize_rel(root: &Path, full: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Normalize one exclusion entry, or reject it when it is not a safe
+/// workspace-relative path/glob. Backslashes are treated as separators on
+/// every platform so a `.ohmyrustignore` written on Windows behaves the
+/// same on Linux/macOS (and vice versa). Absolute paths (POSIX or
+/// `C:\...`), `..` components and empty entries are rejected rather than
+/// silently reinterpreted.
+fn normalize_exclude_entry(raw: &str) -> Option<String> {
+    let mut entry = raw.trim().replace('\\', "/");
+    // Strip a leading "./" (possibly repeated) and trailing slashes.
+    while let Some(rest) = entry.strip_prefix("./") {
+        entry = rest.to_owned();
+    }
+    while entry.len() > 1 && entry.ends_with('/') {
+        entry.pop();
+    }
+    if entry.is_empty() || entry == "." || entry.starts_with('/') {
+        return None;
+    }
+    // Windows drive / UNC-style absolute paths, e.g. `C:/x` or `//host/x`.
+    let bytes = entry.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in entry.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Parse `.ohmyrustignore` contents: one relative path prefix/glob per
+/// line, blank lines and `#` comment lines ignored, unsafe entries
+/// dropped (see [`normalize_exclude_entry`]).
+fn parse_ohmyrustignore(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(normalize_exclude_entry)
+        .collect()
+}
+
+/// Load `<cwd>/.ohmyrustignore`, if present. A symlinked ignore file is
+/// only followed when its target stays inside the workspace, so audit
+/// never reads (or is steered by) a file outside the tree being audited.
+/// Missing/unreadable/escaping files simply contribute no entries.
+fn load_ohmyrustignore(cwd: &Path) -> Vec<String> {
+    let path = cwd.join(".ohmyrustignore");
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() {
+        let (Ok(target), Ok(root)) = (fs::canonicalize(&path), fs::canonicalize(cwd)) else {
+            return Vec::new();
+        };
+        if !target.starts_with(&root) {
+            return Vec::new();
+        }
+    } else if !meta.is_file() {
+        return Vec::new();
+    }
+    fs::read_to_string(&path)
+        .map(|content| parse_ohmyrustignore(&content))
+        .unwrap_or_default()
+}
+
+/// Match one path segment against a glob segment (`*` = any run, `?` =
+/// any single character; neither crosses `/` because segments are split
+/// before this is called).
+fn glob_segment_matches(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    // Classic two-pointer wildcard match with backtracking on `*`.
+    let (mut pi, mut ti) = (0_usize, 0_usize);
+    let (mut star, mut retry) = (None, 0_usize);
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star = Some(pi);
+            retry = ti;
+            pi += 1;
+        } else if let Some(star_pi) = star {
+            pi = star_pi + 1;
+            retry += 1;
+            ti = retry;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// Match a `/`-separated glob against a `/`-separated relative path.
+/// `**` as a whole segment matches zero or more segments.
+fn glob_path_matches(pattern: &str, path: &str) -> bool {
+    let pat: Vec<&str> = pattern.split('/').collect();
+    let seg: Vec<&str> = path.split('/').collect();
+    fn rec(pat: &[&str], seg: &[&str]) -> bool {
+        match pat.first() {
+            None => seg.is_empty(),
+            Some(&"**") => (0..=seg.len()).any(|skip| rec(&pat[1..], &seg[skip..])),
+            Some(first) => {
+                !seg.is_empty() && glob_segment_matches(first, seg[0]) && rec(&pat[1..], &seg[1..])
+            }
+        }
+    }
+    rec(&pat, &seg)
+}
+
 fn is_excluded(rel_path: &str, prefixes: &[String]) -> bool {
     if prefixes.is_empty() {
         return false;
     }
+    let rel = rel_path.replace('\\', "/");
     prefixes.iter().any(|raw| {
-        let p = raw.replace('\\', "/");
-        let p = p.trim_matches('/');
-        !p.is_empty() && (rel_path == p || rel_path.starts_with(&format!("{p}/")))
+        let Some(p) = normalize_exclude_entry(raw) else {
+            return false;
+        };
+        if !p.contains(['*', '?']) {
+            // Plain entry: exact path or directory prefix (unchanged
+            // `--exclude` semantics).
+            return rel == p || rel.starts_with(&format!("{p}/"));
+        }
+        // Glob entry: matches the path itself or any ancestor directory,
+        // so `gen*` also excludes everything under a matching directory.
+        // A glob without `/` additionally matches the file name at any
+        // depth, gitignore-style (e.g. `*.gen.rs`).
+        let mut candidate = rel.as_str();
+        loop {
+            if glob_path_matches(&p, candidate) {
+                return true;
+            }
+            match candidate.rsplit_once('/') {
+                Some((parent, _)) => candidate = parent,
+                None => break,
+            }
+        }
+        if !p.contains('/') {
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            return glob_segment_matches(&p, name);
+        }
+        false
     })
 }
 
@@ -595,13 +742,18 @@ pub fn run_audit(opts: &AuditOptions) -> AuditReport {
         None
     };
 
+    // `.ohmyrustignore` entries merge with CLI `--exclude` entries
+    // before any file collection.
+    let mut exclude = opts.exclude.clone();
+    exclude.extend(load_ohmyrustignore(&cwd));
+
     let mut rs_files = Vec::new();
     collect_files(
         &cwd,
         ".rs",
         MatchKind::Suffix,
         &cwd,
-        &opts.exclude,
+        &exclude,
         &mut rs_files,
     );
     if let Some(ref changed) = changed_filter {
@@ -611,7 +763,7 @@ pub fn run_audit(opts: &AuditOptions) -> AuditReport {
         });
     }
 
-    let mut raw_findings = audit_cargo_tomls(&cwd, &opts.exclude);
+    let mut raw_findings = audit_cargo_tomls(&cwd, &exclude);
     if let Some(ref changed) = changed_filter {
         raw_findings.retain(|f| changed.iter().any(|c| c == &f.file));
     }
@@ -790,4 +942,41 @@ pub(crate) fn compute_normalized_score(
         .saturating_mul(1000);
     let penalty = numerator.div_ceil(effective_lines).min(100);
     100_u32.saturating_sub(u32::try_from(penalty).unwrap_or(100))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ohmyrustignore_skips_comments_blanks_and_unsafe_entries() {
+        let entries = parse_ohmyrustignore(
+            "# generated code\n\n  vendored/gen  \n./fixtures/\n*.gen.rs\n../outside\n/abs/path\nC:\\windows\\abs\nsrc\\windows\\gen\n# trailing comment\n",
+        );
+        assert_eq!(
+            entries,
+            vec![
+                "vendored/gen".to_owned(),
+                "fixtures".to_owned(),
+                "*.gen.rs".to_owned(),
+                "src/windows/gen".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn is_excluded_supports_prefixes_and_globs() {
+        let entries = vec![
+            "generated".to_owned(),
+            "*.gen.rs".to_owned(),
+            "vendor/**/proto".to_owned(),
+            "src\\windows".to_owned(),
+        ];
+        assert!(is_excluded("generated/a.rs", &entries));
+        assert!(is_excluded("src/model.gen.rs", &entries));
+        assert!(is_excluded("vendor/x/y/proto/a.rs", &entries));
+        assert!(is_excluded("src/windows/a.rs", &entries));
+        assert!(!is_excluded("src/generated.rs", &entries));
+        assert!(!is_excluded("src/lib.rs", &entries));
+    }
 }
