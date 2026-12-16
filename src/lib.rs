@@ -7,6 +7,7 @@ pub mod audit_cli;
 mod audit_rules;
 pub mod audit_scope;
 pub mod audit_strip;
+mod audit_workspace;
 pub mod clean;
 pub mod cli;
 pub mod deps;
@@ -42,7 +43,7 @@ pub fn help_text() -> &'static str {
        new <cli|lib|service|workspace|rune-gui|gpui|iced|egui> <name> [--linker mold] [--ci github]  Scaffold project\n  \
        doctor [--cwd <dir>] [--json]                         Audit toolchain, wrappers, and Cargo.toml\n  \
        init [--cwd <dir>] [--apply | --check] [--linker mold] [--hooks] Scaffold clippy.toml, [lints], deny.toml, CI, hooks\n  \
-       audit [--cwd <dir>] [--changed] [--strict] [--format sarif|github] Zero-compile 26-rule static scan\n  \
+       audit [--cwd <dir>] [--changed] [--strict] [--format sarif|github] Zero-compile 29-rule static scan\n  \
        investigate [--cwd DIR] [--rule R] [--finding ID] [--scope production|all] [--context N] [--save] [--json] Examine audit evidence\n  \
        prescribe [--cwd DIR] [--case ID] [--severity error|warn] [--scope production|test|bench|example|build-script] [--diagnoses FILE.json] [--format human|json|markdown] [--json] Rank case-specific prescriptions\n  \
        improve --case ID [--plan|--apply|--verify] [--cwd DIR] [--gate] [--json] Plan or verify case improvements\n  \

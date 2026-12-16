@@ -373,7 +373,7 @@ mod tests {
     });
 
     assert_eq!(report.exit_code, 2);
-    assert_eq!(RULES.len(), 26);
+    assert_eq!(RULES.len(), 29);
 
     let rules_hit: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
     for expected in [
@@ -3187,4 +3187,143 @@ fn waive_expires_active_expired_and_backward_compatible() {
         .expect_err("reject invalid expires");
         assert!(err.contains("YYYY-MM-DD"), "{err}");
     }
+}
+
+#[test]
+fn audit_workspace_msrv_dep_duplication_and_heavy_default_features() {
+    let tmp = TempGuard(temp_dir("audit-workspace-cargo-rules"));
+    let root = &tmp.0;
+    fs::create_dir_all(root.join("crates/alpha/src")).expect("mkdir alpha");
+    fs::create_dir_all(root.join("crates/beta/src")).expect("mkdir beta");
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/alpha", "crates/beta"]
+resolver = "3"
+
+[workspace.package]
+rust-version = "1.88"
+
+[workspace.dependencies]
+serde = "1.0"
+"#,
+    )
+    .expect("write root Cargo.toml");
+
+    fs::write(
+        root.join("crates/alpha/Cargo.toml"),
+        r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.80"
+
+[dependencies]
+serde = "1.0.200"
+thiserror = "1.0"
+reqwest = "0.12"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+"#,
+    )
+    .expect("write alpha Cargo.toml");
+    fs::write(root.join("crates/alpha/src/lib.rs"), "pub fn a() {}\n").expect("write alpha lib");
+
+    fs::write(
+        root.join("crates/beta/Cargo.toml"),
+        r#"[package]
+name = "beta"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = "2.0"
+aws-sdk-s3 = "1.0"
+"#,
+    )
+    .expect("write beta Cargo.toml");
+    fs::write(root.join("crates/beta/src/lib.rs"), "pub fn b() {}\n").expect("write beta lib");
+
+    let report = run_audit(&AuditOptions {
+        cwd: root.clone(),
+        strict: StrictMode::Normal,
+        exclude: Vec::new(),
+        rules_filter: Vec::new(),
+        changed_only: false,
+    });
+    let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
+    assert!(rules.contains(&"WORKSPACE_MSRV_DRIFT"), "{rules:?}");
+    assert_eq!(
+        rules
+            .iter()
+            .filter(|r| **r == "WORKSPACE_DEP_DUPLICATION")
+            .count(),
+        2,
+        "expected workspace-dep duplication (serde) + cross-member conflict (thiserror): {rules:?}"
+    );
+    assert_eq!(
+        rules
+            .iter()
+            .filter(|r| **r == "HEAVY_DEFAULT_FEATURES")
+            .count(),
+        2,
+        "expected reqwest + aws-sdk-s3 (chrono disables default-features): {rules:?}"
+    );
+
+    // Waiver support for the new rules.
+    fs::create_dir_all(root.join(".ohmyrust")).expect("mkdir .ohmyrust");
+    fs::write(
+        root.join(".ohmyrust/project.json"),
+        "{\"waivers\":[{\"rule\":\"WORKSPACE_MSRV_DRIFT\",\"reason\":\"Alpha intentionally supports older toolchain\"}]}\n",
+    )
+    .expect("write waiver");
+    let waived = run_audit(&AuditOptions {
+        cwd: root.clone(),
+        strict: StrictMode::Normal,
+        exclude: Vec::new(),
+        rules_filter: Vec::new(),
+        changed_only: false,
+    });
+    assert!(
+        !waived
+            .findings
+            .iter()
+            .any(|f| f.rule == "WORKSPACE_MSRV_DRIFT"),
+        "{:?}",
+        waived.findings
+    );
+
+    // Single-crate repositories without [workspace] must never trigger workspace-only rules.
+    let single = TempGuard(temp_dir("audit-single-crate-no-ws"));
+    fs::create_dir_all(single.0.join("src")).expect("mkdir single src");
+    fs::write(
+        single.0.join("Cargo.toml"),
+        r#"[package]
+name = "solo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.80"
+
+[dependencies]
+serde = "1.0"
+"#,
+    )
+    .expect("write solo Cargo.toml");
+    fs::write(single.0.join("src/lib.rs"), "pub fn solo() {}\n").expect("write solo lib");
+    let solo_report = run_audit(&AuditOptions {
+        cwd: single.0.clone(),
+        strict: StrictMode::Normal,
+        exclude: Vec::new(),
+        rules_filter: Vec::new(),
+        changed_only: false,
+    });
+    assert!(
+        !solo_report
+            .findings
+            .iter()
+            .any(|f| f.rule == "WORKSPACE_MSRV_DRIFT" || f.rule == "WORKSPACE_DEP_DUPLICATION"),
+        "{:?}",
+        solo_report.findings
+    );
 }

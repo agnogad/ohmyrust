@@ -187,6 +187,21 @@ pub const RULES: &[RuleDef] = &[
         severity: Severity::Error,
         summary: "std::process::exit in library code; return an error or ExitCode to the caller",
     },
+    RuleDef {
+        id: "WORKSPACE_MSRV_DRIFT",
+        severity: Severity::Warn,
+        summary: "Workspace member rust-version diverges from [workspace.package].rust-version or peer members",
+    },
+    RuleDef {
+        id: "WORKSPACE_DEP_DUPLICATION",
+        severity: Severity::Warn,
+        summary: "Workspace member duplicates or conflicts on a dependency version instead of using [workspace.dependencies]",
+    },
+    RuleDef {
+        id: "HEAVY_DEFAULT_FEATURES",
+        severity: Severity::Warn,
+        summary: "Library crate depends on a feature-heavy crate (reqwest/sqlx/chrono/hyper/aws-sdk-*) without default-features = false",
+    },
 ];
 
 pub(crate) fn audit_cargo_tomls(cwd: &Path, exclude: &[String]) -> Vec<Finding> {
@@ -200,6 +215,8 @@ pub(crate) fn audit_cargo_tomls(cwd: &Path, exclude: &[String]) -> Vec<Finding> 
         &mut cargo_paths,
     );
     let mut findings = Vec::new();
+    let mut parsed_inputs: Vec<crate::audit_workspace::ManifestInput> =
+        Vec::with_capacity(cargo_paths.len());
 
     for cargo_path in cargo_paths {
         let rel = normalize_rel(cwd, &cargo_path);
@@ -385,12 +402,21 @@ pub(crate) fn audit_cargo_tomls(cwd: &Path, exclude: &[String]) -> Vec<Finding> 
             &mut subtable_has_pin,
             subtable_start_line,
         );
+        parsed_inputs.push(crate::audit_workspace::ManifestInput {
+            rel,
+            content,
+            has_lib,
+        });
     }
 
+    findings.extend(crate::audit_workspace::audit_workspace_and_features(
+        cwd,
+        &parsed_inputs,
+    ));
     findings
 }
 
-fn strip_toml_inline_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_inline_comment(line: &str) -> &str {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
@@ -565,7 +591,7 @@ fn is_dep_kind(segment: &str) -> bool {
     )
 }
 
-fn parse_dep_table_header(inner: &str) -> (bool, Option<String>) {
+pub(crate) fn parse_dep_table_header(inner: &str) -> (bool, Option<String>) {
     let segs = split_toml_table_segments(inner);
     match segs.as_slice() {
         [kind] if is_dep_kind(kind) => (true, None),

@@ -370,6 +370,45 @@ pub(crate) fn recipe(rule: &str) -> Recipe {
             2,
             true
         ),
+        "WORKSPACE_MSRV_DRIFT" => r!(
+            "unify-workspace-msrv",
+            "Inherit rust-version from [workspace.package] via rust-version.workspace = true.",
+            "Document a deliberate member MSRV exception with a justified waiver.",
+            "Does this member intentionally target a different Rust toolchain than the rest of the workspace?",
+            "Divergent member MSRVs break workspace-wide cargo check on the declared minimum toolchain.",
+            "Run cargo check on the workspace MSRV and verify all members inherit the same rust-version.",
+            3,
+            3,
+            4,
+            1,
+            true
+        ),
+        "WORKSPACE_DEP_DUPLICATION" => r!(
+            "consolidate-workspace-dependencies",
+            "Move shared dependency versions to [workspace.dependencies] and reference them with workspace = true.",
+            "Pin a separate version only when a member requires an incompatible major version and document why.",
+            "Can all workspace members share a single semver requirement in [workspace.dependencies]?",
+            "Duplicate versions inflate Cargo.lock, slow compilation, and cause trait/type incompatibilities across crates.",
+            "Verify Cargo.lock resolves a single version and all workspace tests pass.",
+            3,
+            4,
+            4,
+            1,
+            true
+        ),
+        "HEAVY_DEFAULT_FEATURES" => r!(
+            "trim-heavy-default-features",
+            "Set default-features = false and enable only the minimal features the library actually uses.",
+            "Keep default features only in binary crates or document why the full default stack is required.",
+            "Which default features (TLS backends, runtimes, codecs, macros) are actually needed by this library?",
+            "Libraries that pull default features of reqwest/sqlx/chrono/hyper/aws-sdk-* force unnecessary transitive crates on all downstream users.",
+            "Run cargo tree -d and confirm library builds and tests pass with the minimal feature set.",
+            3,
+            3,
+            4,
+            2,
+            true
+        ),
         _ => r!(
             "review-unmapped-rule",
             "Review the audit match before proposing a change.",
