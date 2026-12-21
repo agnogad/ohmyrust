@@ -1782,6 +1782,7 @@ fn anneal_inspired_anti_cheat_and_receipt_work() {
         fail_fast: false,
         verify_unsafe: false,
         receipt_path: Some(receipt_rel.clone()),
+        ..Default::default()
     });
     let receipt = gate_report.receipt.as_ref().expect("receipt present");
     assert_eq!(receipt.unsafe_blocks_count, 2);
@@ -1849,6 +1850,7 @@ fn anneal_inspired_anti_cheat_and_receipt_work() {
         fail_fast: false,
         verify_unsafe: false,
         receipt_path: None,
+        ..Default::default()
     });
     let clippy_step = custom_gate
         .gates

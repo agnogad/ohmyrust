@@ -43,6 +43,7 @@ pub struct VerificationReceipt {
     pub ffi_extern_count: usize,
     pub inline_asm_count: usize,
     pub unsafe_verification: String,
+    pub coverage_pct: Option<f64>,
     cases: Vec<CaseReceipt>,
     /// Serialized `ImprovementReceipt`s, stored once so `improve` and the receipt share one form.
     improvements: Vec<JsonValue>,
@@ -349,6 +350,7 @@ pub fn build_receipt(
         ffi_extern_count: metrics.ffi_extern_count,
         inline_asm_count: metrics.inline_asm_count,
         unsafe_verification: unsafe_verification.to_owned(),
+        coverage_pct: None,
         cases: Vec::new(),
         improvements: Vec::new(),
     }
@@ -437,6 +439,9 @@ impl VerificationReceipt {
             ("skipped_steps", to_arr(&self.skipped_steps)),
             ("assumptions", assumptions),
         ];
+        if let Some(pct) = self.coverage_pct {
+            fields.push(("coverage_pct", JsonValue::Number(pct)));
+        }
         if !self.cases.is_empty() {
             fields.push((
                 "cases",
@@ -536,6 +541,28 @@ pub fn diff_receipts_json(base_raw: &str, head_raw: &str) -> Result<JsonValue, S
         .unwrap_or(0)
         .saturating_sub(i64::try_from(get_arr_len(&base, "degraded_steps")).unwrap_or(0));
 
+    let get_f64 = |v: &JsonValue, key: &str| -> Option<f64> {
+        match v.as_object()?.get(key)? {
+            JsonValue::Number(n) if n.is_finite() => Some(*n),
+            JsonValue::Integer(i) =>
+            {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "coverage percentage integers are bounded and exact in f64"
+                )]
+                Some(*i as f64)
+            }
+            _ => None,
+        }
+    };
+    let coverage_delta_pct = match (
+        get_f64(&base, "coverage_pct"),
+        get_f64(&head, "coverage_pct"),
+    ) {
+        (Some(b), Some(h)) => Some(((h - b) * 100.0).round() / 100.0),
+        _ => None,
+    };
+
     let base_tainted = get_bool(&base, "tainted");
     let head_tainted = get_bool(&head, "tainted");
     let regressed = waived_delta > 0
@@ -546,6 +573,7 @@ pub fn diff_receipts_json(base_raw: &str, head_raw: &str) -> Result<JsonValue, S
         || head_failed_count > 0
         || skipped_delta > 0
         || degraded_delta > 0
+        || coverage_delta_pct.is_some_and(|d| d < 0.0)
         || (!base_tainted && head_tainted);
 
     let opt = |v: Option<String>| match v {
@@ -566,6 +594,10 @@ pub fn diff_receipts_json(base_raw: &str, head_raw: &str) -> Result<JsonValue, S
         ("inline_asm_delta", JsonValue::Integer(asm_delta)),
         ("skipped_steps_delta", JsonValue::Integer(skipped_delta)),
         ("degraded_steps_delta", JsonValue::Integer(degraded_delta)),
+        (
+            "coverage_delta_pct",
+            coverage_delta_pct.map_or(JsonValue::Null, JsonValue::Number),
+        ),
     ]))
 }
 
