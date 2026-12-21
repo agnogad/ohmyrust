@@ -6,6 +6,11 @@ use crate::cli::{ArgCursor, OutputMode, cli_error, required_value};
 use crate::fs_util::resolve_cwd;
 use crate::json::JsonValue;
 
+#[path = "port_plan.rs"]
+pub mod plan;
+
+pub use plan::{CrateRecommendation, MigrationPhase, format_markdown};
+
 #[derive(Debug, Clone, Default)]
 pub struct LangStats {
     pub files: usize,
@@ -23,6 +28,10 @@ pub struct PortReport {
     pub recommended_strategy: String,
     pub rationale: String,
     pub next_steps: Vec<String>,
+    pub crate_recommendations: Vec<CrateRecommendation>,
+    pub ffi_surface_count: usize,
+    pub recommended_bridge: Option<String>,
+    pub migration_phases: Vec<MigrationPhase>,
 }
 
 fn classify_extension(ext: &str) -> Option<&'static str> {
@@ -287,6 +296,17 @@ pub fn analyze_port(cwd_opt: Option<&Path>) -> PortReport {
         )
     };
 
+    let crate_recommendations = plan::collect_crate_recommendations(&cwd);
+    let ffi_surface_count = plan::estimate_ffi_surface(&cwd);
+    let recommended_bridge = plan::recommend_bridge(&languages, &detected_bridges);
+    let migration_phases = plan::build_migration_phases(
+        &cwd,
+        &recommended_strategy,
+        recommended_bridge.as_deref(),
+        ffi_surface_count,
+        &crate_recommendations,
+    );
+
     PortReport {
         status: "ok".to_owned(),
         exit_code: 0,
@@ -297,6 +317,10 @@ pub fn analyze_port(cwd_opt: Option<&Path>) -> PortReport {
         recommended_strategy,
         rationale,
         next_steps,
+        crate_recommendations,
+        ffi_surface_count,
+        recommended_bridge,
+        migration_phases,
     }
 }
 
@@ -351,8 +375,62 @@ impl PortReport {
                 JsonValue::Array(
                     self.next_steps
                         .iter()
-                        .cloned()
-                        .map(JsonValue::String)
+                        .map(|s| JsonValue::String(s.to_owned()))
+                        .collect(),
+                ),
+            ),
+            (
+                "crate_recommendations",
+                JsonValue::Array(
+                    self.crate_recommendations
+                        .iter()
+                        .map(|r| {
+                            JsonValue::from_pairs(vec![
+                                (
+                                    "source_package",
+                                    JsonValue::String(r.source_package.to_owned()),
+                                ),
+                                ("ecosystem", JsonValue::String(r.ecosystem.to_owned())),
+                                ("rust_crate", JsonValue::String(r.rust_crate.to_owned())),
+                                ("notes", JsonValue::String(r.notes.to_owned())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "ffi_surface_count",
+                JsonValue::Integer(i64::try_from(self.ffi_surface_count).unwrap_or(0)),
+            ),
+            (
+                "recommended_bridge",
+                self.recommended_bridge
+                    .as_deref()
+                    .map_or(JsonValue::Null, |b| JsonValue::String(b.to_owned())),
+            ),
+            (
+                "migration_phases",
+                JsonValue::Array(
+                    self.migration_phases
+                        .iter()
+                        .map(|p| {
+                            JsonValue::from_pairs(vec![
+                                (
+                                    "phase",
+                                    JsonValue::Integer(i64::try_from(p.phase).unwrap_or(0)),
+                                ),
+                                ("title", JsonValue::String(p.title.to_owned())),
+                                (
+                                    "steps",
+                                    JsonValue::Array(
+                                        p.steps
+                                            .iter()
+                                            .map(|s| JsonValue::String(s.to_owned()))
+                                            .collect(),
+                                    ),
+                                ),
+                            ])
+                        })
                         .collect(),
                 ),
             ),
@@ -360,18 +438,34 @@ impl PortReport {
     }
 }
 
-const USAGE: &str = "Usage: ohmyrust port [--cwd <dir>] [--json]";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortFormat {
+    Human,
+    Json,
+    Markdown,
+}
+
+const USAGE: &str =
+    "Usage: ohmyrust port [--cwd <dir>] [--plan] [--format human|json|markdown] [--json]";
 
 pub fn run_cli(args: &[String]) -> i32 {
     let mut cwd_arg: Option<PathBuf> = None;
-    let mut mode = OutputMode::Human;
+    let mut format = PortFormat::Human;
+    let mut show_plan = false;
     let mut cur = ArgCursor::new(args);
     while let Some(arg) = cur.next_arg() {
+        let mode = if format == PortFormat::Json {
+            OutputMode::Json
+        } else {
+            OutputMode::Human
+        };
         if arg == "-h" || arg == "--help" {
             println!("{USAGE}");
             return 0;
         } else if arg == "--json" {
-            mode = OutputMode::Json;
+            format = PortFormat::Json;
+        } else if arg == "--plan" {
+            show_plan = true;
         } else {
             match required_value(&mut cur, arg, "--cwd") {
                 Ok(Some(val)) => {
@@ -381,14 +475,37 @@ pub fn run_cli(args: &[String]) -> i32 {
                 Ok(None) => {}
                 Err(err) => return cli_error(mode, &err),
             }
+            match required_value(&mut cur, arg, "--format") {
+                Ok(Some("human")) => {
+                    format = PortFormat::Human;
+                    continue;
+                }
+                Ok(Some("json")) => {
+                    format = PortFormat::Json;
+                    continue;
+                }
+                Ok(Some("markdown")) => {
+                    format = PortFormat::Markdown;
+                    continue;
+                }
+                Ok(Some(other)) => {
+                    return cli_error(
+                        mode,
+                        &format!("Unknown --format '{other}'; expected human, json, or markdown"),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => return cli_error(mode, &err),
+            }
             return cli_error(mode, &format!("Unexpected argument '{arg}'"));
         }
     }
 
     let report = analyze_port(cwd_arg.as_deref());
-    match mode {
-        OutputMode::Json => println!("{}", report.to_json().to_pretty_string()),
-        OutputMode::Human => {
+    match format {
+        PortFormat::Json => println!("{}", report.to_json().to_pretty_string()),
+        PortFormat::Markdown => println!("{}", format_markdown(&report)),
+        PortFormat::Human => {
             println!(
                 "ohmyrust port — strategy: {} ({})",
                 report.recommended_strategy,
@@ -404,9 +521,35 @@ pub fn run_cli(args: &[String]) -> i32 {
             if !report.detected_bridges.is_empty() {
                 println!("  Bridges: {}", report.detected_bridges.join(", "));
             }
-            println!("  Next steps:");
-            for step in &report.next_steps {
-                println!("    * {step}");
+            if report.ffi_surface_count > 0 || report.recommended_bridge.is_some() {
+                println!(
+                    "  FFI surface: {} entry points (recommended bridge: {})",
+                    report.ffi_surface_count,
+                    report.recommended_bridge.as_deref().unwrap_or("none")
+                );
+            }
+            if !report.crate_recommendations.is_empty() {
+                println!("  Crate recommendations:");
+                for rec in &report.crate_recommendations {
+                    println!(
+                        "    - {} ({}) -> {} ({})",
+                        rec.source_package, rec.ecosystem, rec.rust_crate, rec.notes
+                    );
+                }
+            }
+            if show_plan {
+                println!("  Migration plan:");
+                for phase in &report.migration_phases {
+                    println!("    Phase {}: {}", phase.phase, phase.title);
+                    for step in &phase.steps {
+                        println!("      - {step}");
+                    }
+                }
+            } else {
+                println!("  Next steps:");
+                for step in &report.next_steps {
+                    println!("    * {step}");
+                }
             }
         }
     }
