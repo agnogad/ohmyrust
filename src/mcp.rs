@@ -16,6 +16,9 @@ use crate::init::{HooksMode, InitOptions, plan_init};
 use crate::investigate::{DEFAULT_CONTEXT, InvestigationOptions, ScopeFilter, run_investigate};
 use crate::json::{JsonValue, parse_json};
 use crate::mcp_install::{McpInstallAction, McpInstallScope, run_mcp_install};
+use crate::mcp_prompts::{
+    is_safe_case_id, progress_notification, prompts_get, prompts_list, resource_templates_list,
+};
 use crate::mcp_schema::tools_list;
 use crate::port::analyze_port;
 use crate::prescribe::{PrescriptionOptions, run_prescribe};
@@ -134,7 +137,11 @@ fn execute_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> Result<JsonVa
                 report.status = "fail".to_owned();
                 report.exit_code = 2;
             }
-            report.to_json()
+            if arg_bool(args, "summary").unwrap_or(false) {
+                report.to_json_with_summary()
+            } else {
+                report.to_json()
+            }
         }
         "ohmyrust_investigate" => {
             let context = match args.get("context") {
@@ -455,12 +462,26 @@ fn resources_list() -> JsonValue {
 }
 
 pub(crate) fn read_resource(uri: &str, cwd: &Path) -> Result<JsonValue, String> {
-    let rel = match uri {
-        "ohmyrust://project.json" => ".ohmyrust/project.json",
-        "ohmyrust://receipt.json" => ".ohmyrust/receipt.json",
-        _ => return Err(format!("Unknown resource URI: '{uri}'")),
+    let path = match uri {
+        "ohmyrust://project.json" => cwd.join(".ohmyrust/project.json"),
+        "ohmyrust://receipt.json" => cwd.join(".ohmyrust/receipt.json"),
+        _ => {
+            if let Some(raw_id) = uri.strip_prefix("ohmyrust://cases/") {
+                if !is_safe_case_id(raw_id) {
+                    return Err(format!("Invalid case resource ID: '{raw_id}'"));
+                }
+                let cases_dir = cwd.join(".ohmyrust/cases");
+                let with_ext = cases_dir.join(format!("{raw_id}.json"));
+                if with_ext.is_file() {
+                    with_ext
+                } else {
+                    cases_dir.join(raw_id)
+                }
+            } else {
+                return Err(format!("Unknown resource URI: '{uri}'"));
+            }
+        }
     };
-    let path = cwd.join(rel);
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     Ok(JsonValue::from_pairs(vec![(
@@ -474,27 +495,32 @@ pub(crate) fn read_resource(uri: &str, cwd: &Path) -> Result<JsonValue, String> 
 }
 
 pub fn handle_mcp_request(line: &str) -> Option<String> {
+    handle_mcp_request_messages(line).pop()
+}
+
+pub fn handle_mcp_request_messages(line: &str) -> Vec<String> {
     let Ok(val) = parse_json(line) else {
-        return Some(json_rpc_error(JsonValue::Null, -32700, "Parse error").to_compact_string());
+        return vec![json_rpc_error(JsonValue::Null, -32700, "Parse error").to_compact_string()];
     };
     let Some(obj) = val.as_object() else {
-        return Some(
+        return vec![
             json_rpc_error(JsonValue::Null, -32600, "Invalid Request").to_compact_string(),
-        );
+        ];
     };
 
     let id = obj.get("id").cloned().unwrap_or(JsonValue::Null);
     let Some(method) = obj.get("method").and_then(JsonValue::as_str) else {
-        return Some(
+        return vec![
             json_rpc_error(id, -32600, "Invalid Request: missing 'method'").to_compact_string(),
-        );
+        ];
     };
 
     // Notifications (no id) require no response.
     if method.starts_with("notifications/") || !obj.contains_key("id") {
-        return None;
+        return Vec::new();
     }
 
+    let mut messages = Vec::new();
     let response = match method {
         "initialize" => json_rpc_result(
             id,
@@ -508,6 +534,7 @@ pub fn handle_mcp_request(line: &str) -> Option<String> {
                     JsonValue::from_pairs(vec![
                         ("tools", JsonValue::object()),
                         ("resources", JsonValue::object()),
+                        ("prompts", JsonValue::object()),
                     ]),
                 ),
                 (
@@ -522,6 +549,24 @@ pub fn handle_mcp_request(line: &str) -> Option<String> {
         "ping" => json_rpc_result(id, JsonValue::object()),
         "tools/list" => json_rpc_result(id, tools_list()),
         "resources/list" => json_rpc_result(id, resources_list()),
+        "resources/templates/list" => json_rpc_result(id, resource_templates_list()),
+        "prompts/list" => json_rpc_result(id, prompts_list()),
+        "prompts/get" => {
+            let params = obj.get("params").and_then(JsonValue::as_object);
+            let name = params
+                .and_then(|p| p.get("name"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let empty = BTreeMap::new();
+            let prompt_args = params
+                .and_then(|p| p.get("arguments"))
+                .and_then(JsonValue::as_object)
+                .unwrap_or(&empty);
+            match prompts_get(name, prompt_args) {
+                Ok(res) => json_rpc_result(id, res),
+                Err(msg) => json_rpc_error(id, -32602, &msg),
+            }
+        }
         "resources/read" => {
             let uri = obj
                 .get("params")
@@ -540,6 +585,19 @@ pub fn handle_mcp_request(line: &str) -> Option<String> {
                 .and_then(|p| p.get("name"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
+            let progress_token = params
+                .and_then(|p| p.get("_meta"))
+                .and_then(JsonValue::as_object)
+                .and_then(|m| m.get("progressToken"))
+                .filter(|v| matches!(v, JsonValue::String(_) | JsonValue::Integer(_)));
+            if let Some(token) = progress_token
+                && matches!(tool_name, "ohmyrust_gate" | "ohmyrust_improve")
+            {
+                messages.push(
+                    progress_notification(token, 0, 1, &format!("Starting {tool_name}"))
+                        .to_compact_string(),
+                );
+            }
             let empty = BTreeMap::new();
             let args_res = match params.and_then(|p| p.get("arguments")) {
                 None | Some(JsonValue::Null) => Ok(&empty),
@@ -547,18 +605,28 @@ pub fn handle_mcp_request(line: &str) -> Option<String> {
                     .as_object()
                     .ok_or("Invalid arguments: expected JSON object"),
             };
-            match args_res {
+            let tool_resp = match args_res {
                 Ok(args) => match execute_tool(tool_name, args) {
                     Ok(res) => json_rpc_result(id, res),
                     Err(msg) => json_rpc_error(id, -32602, &msg),
                 },
                 Err(msg) => json_rpc_error(id, -32602, msg),
+            };
+            if let Some(token) = progress_token
+                && matches!(tool_name, "ohmyrust_gate" | "ohmyrust_improve")
+            {
+                messages.push(
+                    progress_notification(token, 1, 1, &format!("Completed {tool_name}"))
+                        .to_compact_string(),
+                );
             }
+            tool_resp
         }
         other => json_rpc_error(id, -32601, &format!("Method not found: {other}")),
     };
 
-    Some(response.to_compact_string())
+    messages.push(response.to_compact_string());
+    messages
 }
 
 pub fn run_cli(args: &[String]) -> i32 {
@@ -628,7 +696,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(reply) = handle_mcp_request(trimmed) {
+        for reply in handle_mcp_request_messages(trimmed) {
             if writeln!(stdout, "{reply}").is_err() {
                 return 1;
             }
@@ -645,7 +713,7 @@ mod resource_tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{handle_mcp_request, read_resource};
+    use super::{handle_mcp_request, handle_mcp_request_messages, read_resource};
     use crate::json::parse_json;
 
     #[test]
@@ -660,13 +728,45 @@ mod resource_tests {
                 .and_then(crate::json::JsonValue::as_object)
                 .and_then(|r| r.get("capabilities"))
                 .and_then(crate::json::JsonValue::as_object)
-                .is_some_and(|c| c.contains_key("resources"))
+                .is_some_and(|c| c.contains_key("resources") && c.contains_key("prompts"))
         );
 
         let list_raw = handle_mcp_request(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#)
             .expect("resources/list returns response");
         assert!(list_raw.contains("ohmyrust://project.json"));
         assert!(list_raw.contains("ohmyrust://receipt.json"));
+
+        let tmpl_raw =
+            handle_mcp_request(r#"{"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}"#)
+                .expect("resources/templates/list");
+        assert!(tmpl_raw.contains("ohmyrust://cases/{id}"));
+
+        let prompts_raw = handle_mcp_request(r#"{"jsonrpc":"2.0","id":4,"method":"prompts/list"}"#)
+            .expect("prompts/list");
+        assert!(prompts_raw.contains("rust-pre-commit-gate"));
+        assert!(prompts_raw.contains("rust-audit-triage"));
+        assert!(prompts_raw.contains("rust-port-assessment"));
+
+        let get_raw = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"rust-audit-triage","arguments":{"cwd":"/tmp/demo"}}}"#,
+        )
+        .expect("prompts/get");
+        assert!(get_raw.contains("ohmyrust_investigate"));
+        assert!(get_raw.contains("/tmp/demo"));
+
+        // Progress notifications emitted only when _meta.progressToken is supplied.
+        let with_prog = handle_mcp_request_messages(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ohmyrust_gate","arguments":{"cwd":"/nonexistent-dir-ohmyrust-test"},"_meta":{"progressToken":"tok-1"}}}"#,
+        );
+        assert_eq!(with_prog.len(), 3);
+        assert!(with_prog[0].contains("notifications/progress"));
+        assert!(with_prog[0].contains("tok-1"));
+        assert!(with_prog[1].contains("notifications/progress"));
+
+        let without_prog = handle_mcp_request_messages(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ohmyrust_gate","arguments":{"cwd":"/nonexistent-dir-ohmyrust-test"}}}"#,
+        );
+        assert_eq!(without_prog.len(), 1);
     }
 
     #[test]
@@ -685,6 +785,12 @@ mod resource_tests {
         assert!(proj.to_compact_string().contains("waivers"));
         let rcpt = read_resource("ohmyrust://receipt.json", &dir).expect("read receipt resource");
         assert!(rcpt.to_compact_string().contains("tainted"));
+        let cases_dir = meta_dir.join("cases");
+        fs::create_dir_all(&cases_dir).expect("create cases dir");
+        fs::write(cases_dir.join("case-1.json"), r#"{"id":"case-1"}"#).expect("write case");
+        let case_res = read_resource("ohmyrust://cases/case-1", &dir).expect("read case resource");
+        assert!(case_res.to_compact_string().contains("case-1"));
+        assert!(read_resource("ohmyrust://cases/../project.json", &dir).is_err());
         assert!(read_resource("ohmyrust://unknown.json", &dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
