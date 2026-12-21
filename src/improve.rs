@@ -324,6 +324,8 @@ fn current_cases(
         context: 0,
         save: false,
         output: None,
+        members: Vec::new(),
+        no_cache: false,
     })
 }
 

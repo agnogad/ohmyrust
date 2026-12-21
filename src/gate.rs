@@ -2,13 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::audit::{AuditOptions, Severity, run_audit};
+use crate::audit::{AuditOptions, Severity, run_audit, validate_members};
 use crate::cli::{ArgCursor, OutputMode, StrictMode, push_csv, required_value};
 use crate::fs_util::{
     probe_command, resolve_cwd, run_command_with_timeout, sanitize_terminal_text, tail_chars,
     write_stdout_line,
 };
-use crate::json::{JsonValue, parse_json};
+use crate::json::JsonValue;
 use crate::receipt::{
     VerificationReceipt, build_receipt, collect_code_metrics, write_receipt_file,
 };
@@ -36,70 +36,7 @@ impl PartialEq<&str> for GateStatus {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct GateOverrides {
-    fmt_args: Option<Vec<String>>,
-    clippy_args: Option<Vec<String>>,
-    test_args: Option<Vec<String>>,
-    timeout_secs: Option<u64>,
-}
-
-pub(crate) fn load_gate_overrides(cwd: &Path) -> GateOverrides {
-    let Ok(raw) = fs::read_to_string(cwd.join(".ohmyrust").join("project.json")) else {
-        return GateOverrides::default();
-    };
-    let Ok(val) = parse_json(&raw) else {
-        return GateOverrides::default();
-    };
-    let Some(obj) = val.as_object() else {
-        return GateOverrides::default();
-    };
-    let read_str_list = |key: &str| -> Option<Vec<String>> {
-        let items: Vec<String> = obj
-            .get(key)?
-            .as_array()?
-            .iter()
-            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-            .collect();
-        if items.is_empty() { None } else { Some(items) }
-    };
-    // A gate_timeout_secs of 0 or a non-integer is ignored, as an absent key is:
-    // the gate keeps its built-in default rather than failing before it runs.
-    let timeout_secs = obj
-        .get("gate_timeout_secs")
-        .and_then(|v| match v {
-            JsonValue::Integer(n) => u64::try_from(*n).ok(),
-            JsonValue::Number(n) => {
-                if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 {
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "verified finite non-negative integer via is_finite, fract() == 0.0, and >= 1.0"
-                    )]
-                    Some(*n as u64)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        })
-        .filter(|secs| *secs >= 1);
-    GateOverrides {
-        fmt_args: read_str_list("fmt_args"),
-        clippy_args: read_str_list("clippy_args"),
-        test_args: read_str_list("test_args"),
-        timeout_secs,
-    }
-}
-
-/// The gate timeout in seconds: the CLI or MCP value when one is given,
-/// else `.ohmyrust/project.json`'s `gate_timeout_secs`, else 120.
-pub(crate) fn effective_timeout_secs(cli: Option<u64>, overrides: &GateOverrides) -> u64 {
-    cli.or(overrides.timeout_secs)
-        .unwrap_or(DEFAULT_GATE_TIMEOUT_SECS)
-}
-
-const DEFAULT_GATE_TIMEOUT_SECS: u64 = 120;
+pub(crate) use table::{GateOverrides, effective_timeout_secs, load_gate_overrides};
 
 #[derive(Debug, Clone, Default)]
 pub struct GateOptions {
@@ -110,6 +47,8 @@ pub struct GateOptions {
     pub fail_fast: bool,
     pub verify_unsafe: bool,
     pub receipt_path: Option<PathBuf>,
+    pub members: Vec<String>,
+    pub no_cache: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -217,12 +156,19 @@ pub(crate) fn run_gate_with_defaults(opts: &GateOptions) -> GateReport {
 
 fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -> GateReport {
     let cargo_toml_path = cwd.join("Cargo.toml");
-    if !cargo_toml_path.exists() {
+    let preflight_err = if !cargo_toml_path.exists() {
+        Some(format!("No Cargo.toml in {}", cwd.display()))
+    } else if !opts.members.is_empty() {
+        validate_members(&cwd, &opts.members).err()
+    } else {
+        None
+    };
+    if let Some(err) = preflight_err {
         return GateReport {
             status: GateStatus::Fail,
             exit_code: 2,
             score: None,
-            error: Some(format!("No Cargo.toml in {}", cwd.display())),
+            error: Some(err),
             cwd,
             gates: Vec::new(),
             receipt: None,
@@ -245,6 +191,8 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
             exclude: Vec::new(),
             rules_filter: Vec::new(),
             changed_only: false,
+            members: opts.members.clone(),
+            no_cache: opts.no_cache,
         }))
     };
     let audit_score = audit_report.as_ref().map(|r| r.score);
@@ -624,19 +572,23 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut fail_fast = false;
     let mut verify_unsafe = false;
     let mut receipt_path: Option<PathBuf> = None;
+    let mut members = Vec::new();
+    let mut no_cache = false;
 
     let mut cur = ArgCursor::new(args);
     let mut cli_err: Option<String> = None;
     while let Some(arg) = cur.next_arg() {
         if arg == "-h" || arg == "--help" {
             println!(
-                "Usage: ohmyrust gate [--cwd <dir>] [--strict] [--timeout <secs>] [--skip <steps>] [--fail-fast] [--verify-unsafe] [--receipt [path]] [--json]"
+                "Usage: ohmyrust gate [--cwd <dir>] [--strict] [--member <name>] [--no-cache] [--timeout <secs>] [--skip <steps>] [--fail-fast] [--verify-unsafe] [--receipt [path]] [--json]"
             );
             return 0;
         } else if arg == "--json" {
             mode = OutputMode::Json;
         } else if arg == "--strict" {
             strict = StrictMode::Strict;
+        } else if arg == "--no-cache" {
+            no_cache = true;
         } else if arg == "--fail-fast" {
             fail_fast = true;
         } else if arg == "--verify-unsafe" {
@@ -694,6 +646,17 @@ pub fn run_cli(args: &[String]) -> i32 {
                     break;
                 }
             }
+            match required_value(&mut cur, arg, "--member") {
+                Ok(Some(val)) => {
+                    push_csv(&mut members, val);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    cli_err = Some(err);
+                    break;
+                }
+            }
             cli_err = Some(format!("Unknown argument '{arg}'"));
             break;
         }
@@ -741,6 +704,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         fail_fast,
         verify_unsafe,
         receipt_path,
+        members,
+        no_cache,
     });
 
     match mode {
