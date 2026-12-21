@@ -520,3 +520,53 @@ fn auto_apply_supports_overflow_checks_disabled_recipe() {
         "{after}"
     );
 }
+
+#[test]
+fn improve_plan_diff_and_wildcard_dep_pinning_from_cargo_lock() {
+    let project = Project::new();
+    let manifest = fs::read_to_string(project.0.join("Cargo.toml")).unwrap();
+    project.write(
+        "Cargo.toml",
+        &format!("{manifest}\n[dependencies]\nserde = \"*\"\n"),
+    );
+    project.write(
+        "Cargo.lock",
+        "[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\n",
+    );
+    let case = from_rule(&project, "WILDCARD_DEP_VERSION", &["--save"]);
+    let id = string(&case, "case_id");
+
+    let (code, plan) = project.call("improve", &["--case", id, "--plan", "--diff"]);
+    assert_eq!(code, 0, "{plan:?}");
+    let diff = string(&plan, "preview_diff");
+    assert!(diff.contains("--- a/Cargo.toml"), "{diff}");
+    assert!(diff.contains("-serde = \"*\""), "{diff}");
+    assert!(diff.contains("+serde = \"1.0.210\""), "{diff}");
+
+    let (code, applied) = project.call("improve", &["--case", id, "--apply"]);
+    assert_eq!(code, 0, "{applied:?}");
+    let after = fs::read_to_string(project.0.join("Cargo.toml")).unwrap();
+    assert!(after.contains("serde = \"1.0.210\""), "{after}");
+}
+
+#[test]
+fn improve_apply_verify_rolls_back_on_compile_failure() {
+    let project = Project::new();
+    let manifest = fs::read_to_string(project.0.join("Cargo.toml")).unwrap();
+    let broken_manifest = format!("{manifest}\n[profile.release]\noverflow-checks = false\n");
+    project.write("Cargo.toml", &broken_manifest);
+    // Intentional syntax/compile error so `cargo check --all-targets` fails after apply.
+    project.write("src/lib.rs", "pub fn broken() -> i32 { \"not_an_int\" }\n");
+
+    let case = from_rule(&project, "OVERFLOW_CHECKS_DISABLED", &["--save"]);
+    let id = string(&case, "case_id");
+
+    let (code, result) = project.call("improve", &["--case", id, "--apply", "--verify"]);
+    assert_eq!(code, 2, "{result:?}");
+    assert_eq!(string(&result, "status"), "rolled_back");
+    let verification = field(&result, "verification");
+    assert_eq!(field(verification, "rolled_back"), &JsonValue::Bool(true));
+
+    let restored = fs::read_to_string(project.0.join("Cargo.toml")).unwrap();
+    assert_eq!(restored, broken_manifest);
+}

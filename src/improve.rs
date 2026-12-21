@@ -30,6 +30,9 @@ pub struct ImproveOptions {
     pub case: String,
     pub mode: ImproveMode,
     pub gate: bool,
+    pub diff: bool,
+    pub verify_compile: bool,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug)]
@@ -118,7 +121,7 @@ fn load_saved_case(cwd: &Path, id: &str) -> Result<SavedCase, String> {
     })
 }
 
-fn read_target(cwd: &Path, file: &str) -> Result<Option<String>, String> {
+pub(crate) fn read_target(cwd: &Path, file: &str) -> Result<Option<String>, String> {
     let path = owned_path(cwd, file)?;
     match fs::read_to_string(&path) {
         Ok(s) => Ok(Some(s)),
@@ -146,7 +149,7 @@ fn locked_revision<'a>(lock: &'a str, name: &str, url: &str) -> Option<&'a str> 
     revisions.all(|other| other == revision).then_some(revision)
 }
 
-fn toml_string_field<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn toml_string_field<'a>(s: &'a str, key: &str) -> Option<&'a str> {
     s.strip_prefix(key)?
         .trim_start()
         .strip_prefix('=')?
@@ -157,18 +160,30 @@ fn toml_string_field<'a>(s: &'a str, key: &str) -> Option<&'a str> {
 
 #[derive(Debug)]
 pub(crate) struct AutoEdit {
-    path: PathBuf,
-    original: String,
-    replacement: String,
-    old_line: String,
-    new_line: String,
-    lock_hash: Option<String>,
+    pub(crate) path: PathBuf,
+    pub(crate) original: String,
+    pub(crate) replacement: String,
+    pub(crate) old_line: String,
+    pub(crate) new_line: String,
+    pub(crate) lock_hash: Option<String>,
 }
 
 pub(crate) fn auto_edit(cwd: &Path, case: &Case) -> Result<AutoEdit, String> {
+    auto_edit_with_reason(cwd, case, None)
+}
+
+pub(crate) fn auto_edit_with_reason(
+    cwd: &Path,
+    case: &Case,
+    reason: Option<&str>,
+) -> Result<AutoEdit, String> {
     match case.rule.as_str() {
         "UNPINNED_GIT_DEP" => locked_git_edit(cwd, case),
         "OVERFLOW_CHECKS_DISABLED" => overflow_checks_edit(cwd, case),
+        "WILDCARD_DEP_VERSION" => crate::improve_recipes::wildcard_dep_edit(cwd, case),
+        "TOKIO_FULL_IN_LIB" => crate::improve_recipes::tokio_full_edit(cwd, case),
+        "DBG_OR_TODO" => crate::improve_recipes::dbg_unwrap_edit(cwd, case),
+        "ALLOW_WITHOUT_REASON" => crate::improve_recipes::allow_reason_edit(cwd, case, reason),
         _ => Err(format!("No safe auto-apply recipe for {}", case.rule)),
     }
 }
@@ -348,11 +363,10 @@ fn plan(cwd: &Path, opts: &ImproveOptions) -> Result<(JsonValue, String, i32), S
         .find(|c| c.id == id)
         .ok_or_else(|| format!("No current finding for {id}; use --verify if it was edited"))?;
     let prescription = deterministic_prescription(cwd, case);
-    let preview = if prescription.mode == ApplyMode::Auto {
-        auto_edit(cwd, case).ok()
-    } else {
-        None
-    };
+    let preview = auto_edit_with_reason(cwd, case, opts.reason.as_deref()).ok();
+    let preview_diff = preview.as_ref().map(|edit| {
+        crate::improve_recipes::render_unified_diff(&case.file, &edit.original, &edit.replacement)
+    });
     let rendered = preview.as_ref().map_or(JsonValue::Null, |edit| {
         JsonValue::from_pairs(vec![
             ("file", text(&case.file)),
@@ -360,11 +374,11 @@ fn plan(cwd: &Path, opts: &ImproveOptions) -> Result<(JsonValue, String, i32), S
             ("after", text(&edit.new_line)),
         ])
     });
-    let steps = if prescription.mode == ApplyMode::Auto {
+    let steps = if prescription.mode == ApplyMode::Auto || preview.is_some() {
         vec![
             "Save the case snapshot before applying.",
             "Check the saved source and lockfile hashes.",
-            "Pin the dependency using the existing fix recipe, then re-audit.",
+            "Apply the deterministic fix recipe, then re-audit.",
         ]
     } else {
         vec![
@@ -378,15 +392,21 @@ fn plan(cwd: &Path, opts: &ImproveOptions) -> Result<(JsonValue, String, i32), S
             "Run the gate after the explicitly requested apply or verify; plan does not run it.",
         );
     }
+    let diff_block = if opts.diff {
+        preview_diff
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .map_or_else(String::new, |d| format!("\n{d}"))
+    } else {
+        preview.as_ref().map_or_else(String::new, |edit| {
+            format!("\n  - {}\n  + {}", edit.old_line, edit.new_line)
+        })
+    };
     let human = format!(
-        "ohmyrust improve plan — {id} [{}]\n  {}\n  - {}{}",
+        "ohmyrust improve plan — {id} [{}]\n  {}\n  - {}{diff_block}",
         prescription.mode.as_str(),
         prescription.summary(),
         steps.join("\n  - "),
-        preview.map_or_else(String::new, |edit| format!(
-            "\n  - {}\n  + {}",
-            edit.old_line, edit.new_line
-        ))
     );
     Ok((
         JsonValue::from_pairs(vec![
@@ -397,6 +417,10 @@ fn plan(cwd: &Path, opts: &ImproveOptions) -> Result<(JsonValue, String, i32), S
             ("case", case.to_json(&report.audit)),
             ("prescription", prescription.to_json()),
             ("preview", rendered),
+            (
+                "preview_diff",
+                preview_diff.as_deref().map_or(JsonValue::Null, text),
+            ),
             ("steps", crate::investigate::strings(&steps)),
         ]),
         human,
@@ -404,7 +428,10 @@ fn plan(cwd: &Path, opts: &ImproveOptions) -> Result<(JsonValue, String, i32), S
     ))
 }
 
-fn apply(cwd: &Path, id: &str, saved: &SavedCase) -> Result<(Prescription, AuditReport), String> {
+type ApplyOutcome = (Prescription, AuditReport, Vec<(PathBuf, String)>);
+
+fn apply(cwd: &Path, opts: &ImproveOptions, saved: &SavedCase) -> Result<ApplyOutcome, String> {
+    let id = opts.case.as_str();
     let stale = || {
         format!(
             "Stale case {id}: source or lockfile changed; rerun investigate --save and review the plan"
@@ -421,9 +448,12 @@ fn apply(cwd: &Path, id: &str, saved: &SavedCase) -> Result<(Prescription, Audit
         .find(|c| c.id == id && c.file == saved.file && c.source_hash == saved.source_hash)
         .ok_or_else(stale)?;
     let prescription = deterministic_prescription(cwd, case);
-    if prescription.mode != ApplyMode::Auto {
-        if case.rule == "UNPINNED_GIT_DEP"
-            && workspace_lock(cwd).map(|s| fnv1a_64_hex(s.as_bytes())) != saved.lock_hash
+    let edit_res = auto_edit_with_reason(cwd, case, opts.reason.as_deref());
+    if prescription.mode != ApplyMode::Auto && edit_res.is_err() {
+        if matches!(
+            case.rule.as_str(),
+            "UNPINNED_GIT_DEP" | "WILDCARD_DEP_VERSION"
+        ) && workspace_lock(cwd).map(|s| fnv1a_64_hex(s.as_bytes())) != saved.lock_hash
         {
             return Err(stale());
         }
@@ -432,7 +462,7 @@ fn apply(cwd: &Path, id: &str, saved: &SavedCase) -> Result<(Prescription, Audit
             prescription.mode.as_str()
         ));
     }
-    let edit = auto_edit(cwd, case)?;
+    let edit = edit_res?;
     let lock_stale = edit.lock_hash.as_ref().is_some_and(|lh| {
         saved.lock_hash.as_ref() != Some(lh)
             || workspace_lock(cwd)
@@ -446,9 +476,10 @@ fn apply(cwd: &Path, id: &str, saved: &SavedCase) -> Result<(Prescription, Audit
     {
         return Err(stale());
     }
+    let snapshots = vec![(edit.path.to_path_buf(), edit.original)];
     atomic_write(&edit.path, edit.replacement.as_bytes())
         .map_err(|e| format!("Cannot update {}: {e}", saved.file))?;
-    Ok((prescription, report.audit))
+    Ok((prescription, report.audit, snapshots))
 }
 
 pub fn run_improve(opts: &ImproveOptions) -> Result<(JsonValue, String, i32), String> {
@@ -462,13 +493,23 @@ pub fn run_improve(opts: &ImproveOptions) -> Result<(JsonValue, String, i32), St
     let saved = load_saved_case(&cwd, &opts.case)?;
     owned_path(&cwd, RECEIPT_PATH)?;
     let applied = if opts.mode == ImproveMode::Apply {
-        Some(apply(&cwd, &opts.case, &saved)?)
+        Some(apply(&cwd, opts, &saved)?)
     } else {
         audit_workspace(&cwd)?;
         None
     };
+    let mut rolled_back = false;
+    let mut rollback_reason: Option<String> = None;
+    if let Some((_, _, ref snapshots)) = applied
+        && (opts.verify_compile || opts.gate)
+        && let Err(compile_err) = crate::improve_recipes::verify_compile_check(&cwd)
+    {
+        crate::improve_recipes::restore_snapshots(snapshots)?;
+        rolled_back = true;
+        rollback_reason = Some(compile_err);
+    }
     let (before_rule_count, before_file_rule_count, waived_count, pre_audit) =
-        if let Some((_, live)) = &applied {
+        if let Some((_, live, _)) = &applied {
             let (all, local) = rule_counts(live, &saved.rule, &saved.file);
             (all, local, live.waived_count, audit_summary(live))
         } else {
@@ -483,7 +524,7 @@ pub fn run_improve(opts: &ImproveOptions) -> Result<(JsonValue, String, i32), St
         || Ok::<_, String>(read_target(&cwd, &saved.file)?.map(|v| fnv1a_64_hex(v.as_bytes())));
     let post_before_gate = hash_current()?;
     let lock_before_gate = workspace_lock(&cwd).map(|lock| fnv1a_64_hex(lock.as_bytes()));
-    let gate = opts.gate.then(|| {
+    let gate = (opts.gate && !rolled_back).then(|| {
         run_gate_with_defaults(&GateOptions {
             cwd: cwd.clone(),
             timeout_secs: 120,
@@ -513,6 +554,9 @@ pub fn run_improve(opts: &ImproveOptions) -> Result<(JsonValue, String, i32), St
     };
     let mut receipt =
         gate_receipt.unwrap_or_else(|| build_audit_only_receipt(&cwd, post.audit.waived_count));
+    if let Some(ref reason) = rollback_reason {
+        receipt.mark_case_taint(format!("rolled back after compile check failed: {reason}"));
+    }
     if gate_status != "pass" {
         receipt.mark_case_taint(format!("improvement gate: {gate_status}"));
     }
@@ -528,7 +572,7 @@ pub fn run_improve(opts: &ImproveOptions) -> Result<(JsonValue, String, i32), St
             "Cargo.lock changed while verification was running; review and rerun".to_owned(),
         );
     }
-    let prescription_id = applied.as_ref().map(|(p, _)| p.id.to_owned());
+    let prescription_id = applied.as_ref().map(|(p, _, _)| p.id.to_owned());
     let changed_files = [
         (
             saved.file.as_str(),
@@ -562,16 +606,19 @@ pub fn run_improve(opts: &ImproveOptions) -> Result<(JsonValue, String, i32), St
         audit_rule_cleared,
         gate_status: gate_status.to_owned(),
         tainted: receipt.tainted,
+        rolled_back,
         pre_audit,
         post_audit: audit_summary(&post.audit),
         changed_files,
     };
-    let code = if !audit_rule_cleared || (opts.gate && receipt.tainted) {
+    let code = if rolled_back || !audit_rule_cleared || (opts.gate && receipt.tainted) {
         2
     } else {
         0
     };
-    let status = if code != 0 {
+    let status = if rolled_back {
+        "rolled_back"
+    } else if code != 0 {
         "fail"
     } else if receipt.tainted {
         "audit_only"
@@ -605,38 +652,56 @@ pub fn run_improve(opts: &ImproveOptions) -> Result<(JsonValue, String, i32), St
 pub fn run_cli(args: &[String]) -> i32 {
     case_command_output(
         args,
-        "Usage: ohmyrust improve --case CASE_ID [--plan|--apply|--verify] [--cwd DIR] [--gate] [--json]",
+        "Usage: ohmyrust improve --case CASE_ID [--plan|--apply|--verify] [--diff] [--reason TEXT] [--cwd DIR] [--gate] [--json]",
         |args| {
             let mut cwd = PathBuf::from(".");
             let mut case = None;
-            let mut mode = None;
+            let mut plan_flag = false;
+            let mut apply_flag = false;
+            let mut verify_flag = false;
             let mut gate = false;
+            let mut diff = false;
+            let mut reason: Option<String> = None;
             let mut cur = ArgCursor::new(args);
             while let Some(arg) = cur.next_arg() {
                 if let Some(v) = required_value(&mut cur, arg, "--cwd")? {
                     cwd = v.into();
                 } else if let Some(v) = required_value(&mut cur, arg, "--case")? {
                     case = Some(v.to_owned());
+                } else if let Some(v) = required_value(&mut cur, arg, "--reason")? {
+                    reason = Some(v.to_owned());
                 } else if arg == "--gate" {
                     gate = true;
-                } else if matches!(arg, "--plan" | "--apply" | "--verify") {
-                    let selected = match arg {
-                        "--apply" => ImproveMode::Apply,
-                        "--verify" => ImproveMode::Verify,
-                        _ => ImproveMode::Plan,
-                    };
-                    if mode.replace(selected).is_some() {
-                        return Err("Choose only one of --plan, --apply, or --verify".to_owned());
-                    }
+                } else if arg == "--diff" {
+                    diff = true;
+                } else if arg == "--plan" {
+                    plan_flag = true;
+                } else if arg == "--apply" {
+                    apply_flag = true;
+                } else if arg == "--verify" {
+                    verify_flag = true;
                 } else if arg != "--json" {
                     return Err(format!("Unknown improve option: {arg}"));
                 }
             }
+            if plan_flag && (apply_flag || verify_flag) {
+                return Err("Cannot combine --plan with --apply or --verify".to_owned());
+            }
+            let (mode, verify_compile) = if apply_flag {
+                (ImproveMode::Apply, verify_flag)
+            } else if verify_flag {
+                (ImproveMode::Verify, false)
+            } else {
+                (ImproveMode::Plan, false)
+            };
             run_improve(&ImproveOptions {
                 cwd,
                 case: case.ok_or_else(|| "--case is required".to_owned())?,
-                mode: mode.unwrap_or(ImproveMode::Plan),
+                mode,
                 gate,
+                diff,
+                verify_compile,
+                reason,
             })
         },
     )
