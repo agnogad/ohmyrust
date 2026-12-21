@@ -266,7 +266,6 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
 
     let path_scope = classify_path(rel_path);
     let is_lib_rs = rel_path == "src/lib.rs" || rel_path.ends_with("/src/lib.rs");
-    let mut blocking_candidates: Vec<(usize, Scope)> = Vec::new();
 
     let scopes = line_scopes(&stripped, path_scope);
     let async_functions = AsyncFunctions::scan(&stripped, &comment_boundaries, |line| {
@@ -483,10 +482,15 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
             });
         }
 
-        if finding_scope.is_production_code()
-            && (code.contains("std::thread::sleep") || code.contains("std::fs::"))
-        {
-            blocking_candidates.push((line_num, finding_scope));
+        if async_functions.blocking_lines.contains(&idx) {
+            findings.push(Finding {
+                rule: "BLOCKING_IN_ASYNC_FILE".to_owned(),
+                severity: Severity::Warn,
+                file: rel_path.to_owned(),
+                line: line_num,
+                scope: finding_scope,
+                message: "Blocking std::fs/std::thread::sleep/std::net call inside async context; use tokio equivalents or spawn_blocking.".to_owned(),
+            });
         }
 
         if async_functions.lock_lines.contains(&idx) {
@@ -558,19 +562,6 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
                 line: line_num,
                 scope: finding_scope,
                 message: "Unbounded channel risks unbounded memory growth; prefer bounded channel with backpressure.".to_owned(),
-            });
-        }
-    }
-
-    if async_functions.has_async_fn {
-        for (line_num, finding_scope) in blocking_candidates {
-            findings.push(Finding {
-                rule: "BLOCKING_IN_ASYNC_FILE".to_owned(),
-                severity: Severity::Warn,
-                file: rel_path.to_owned(),
-                line: line_num,
-                scope: finding_scope,
-                message: "Blocking std::fs/std::thread::sleep in file containing async fn; use tokio::fs or spawn_blocking.".to_owned(),
             });
         }
     }
