@@ -9,6 +9,7 @@ use crate::audit_strip::contains_word;
 pub(crate) struct AsyncFunctions {
     pub(crate) has_async_fn: bool,
     pub(crate) lock_lines: BTreeSet<usize>,
+    pub(crate) blocking_lines: BTreeSet<usize>,
 }
 
 impl AsyncFunctions {
@@ -26,66 +27,153 @@ impl AsyncFunctions {
             return result;
         }
         let tokens = tokenize(lines, comments);
-        let mut functions: Vec<Function> = Vec::new();
-        let mut async_keyword = None;
+        let mut frames: Vec<Frame<'_>> = Vec::new();
+        let mut async_fn_keyword = None;
         for (i, token) in tokens.iter().enumerate() {
-            while functions.last().is_some_and(|item| item.body.end <= i) {
-                functions.pop();
+            while frames.last().is_some_and(|item| item.body.end <= i) {
+                frames.pop();
             }
-            if token.text == "async" {
-                // The audit recognizes the keywords together on one stripped source line.
+            if token.text == "async" && is_production(token.line) {
                 let rest = &lines[token.line][token.column + "async".len()..];
                 if rest.starts_with(is_rust_whitespace) || rest.starts_with('$') {
-                    async_keyword = qualified_fn(&tokens, i);
+                    async_fn_keyword = qualified_fn(&tokens, i);
+                }
+                if let Some(open_brace) = async_block_brace(&tokens, i) {
+                    result.has_async_fn = true;
+                    let inherited = frames
+                        .iter()
+                        .rev()
+                        .find(|f| !f.known_lock_params.is_empty())
+                        .map(|f| {
+                            f.known_lock_params
+                                .iter()
+                                .map(|p| LockParam {
+                                    name: p.name,
+                                    line: p.line,
+                                    may_hold_guard: false,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    frames.push(Frame {
+                        body: open_brace + 1..tokens[open_brace].next,
+                        is_async: true,
+                        known_lock_params: inherited,
+                        active_guards: Vec::new(),
+                        brace_depth: 0,
+                        skip_lock_until: 0,
+                    });
                 }
             }
-            let is_async = async_keyword == Some(i) && is_production(token.line);
+            let is_async = async_fn_keyword == Some(i) && is_production(token.line);
             if token.text == "fn"
-                && (is_async || !functions.is_empty())
                 && let Some((parameters, body)) = function_ranges(&tokens, i)
             {
-                result.has_async_fn |= is_async;
-                let params = is_async.then(|| lock_params(&tokens, parameters));
-                functions.push(Function { body, params });
+                let params = lock_params(&tokens, parameters);
+                if is_async || !frames.is_empty() || !params.is_empty() {
+                    result.has_async_fn |= is_async;
+                    frames.push(Frame {
+                        body,
+                        is_async,
+                        known_lock_params: params,
+                        active_guards: Vec::new(),
+                        brace_depth: 0,
+                        skip_lock_until: 0,
+                    });
+                }
             }
-            let Some(item) = functions.last_mut() else {
+            let Some(item) = frames.last_mut() else {
                 continue;
             };
-            let Some(params) = &mut item.params else {
-                continue;
-            };
-            if i < item.body.start || !is_production(token.line) {
+            if !item.is_async || i < item.body.start || !is_production(token.line) {
                 continue;
             }
+
+            if token.text == "{" {
+                item.brace_depth += 1;
+            } else if token.text == "}" {
+                let closing_depth = item.brace_depth;
+                item.active_guards.retain(|g| g.depth < closing_depth);
+                item.brace_depth = item.brace_depth.saturating_sub(1);
+            }
+
             let rest = &lines[token.line][token.column..];
-            if ident_name(token.text) == "std" && is_sync_lock_path(ident_name(rest)) {
+            if matches!(ident_name(token.text), "std" | "parking_lot")
+                && is_sync_lock_path(ident_name(rest))
+            {
                 result.lock_lines.insert(token.line);
             }
-            if params.is_empty() {
+            if ident_name(token.text) == "std" && is_blocking_std_path(ident_name(rest)) {
+                result.blocking_lines.insert(token.line);
+            }
+
+            // Handle `drop(guard)` / `std::mem::drop(guard)` releasing a held guard before `.await`.
+            if ident_name(token.text) == "drop"
+                && let Some(dropped_var) = dropped_ident(&tokens, i)
+            {
+                item.active_guards
+                    .retain(|g| g.guard_var.as_deref() != Some(dropped_var));
                 continue;
             }
+
+            // Handle `let [mut] <var> = ...lock()/read()/write()...;` bindings with scope tracking.
+            if token.text == "let"
+                && let Some((guard_var, lock_idx, stmt_end)) =
+                    let_lock_binding(&tokens, i, item.body.end)
+            {
+                let receiver = lock_receiver(&tokens, lock_idx, item.body.start);
+                let param_line = receiver.as_ref().and_then(|recv| {
+                    item.known_lock_params.iter().find_map(|param| {
+                        let matched = recv.clone().any(|j| {
+                            ident_name(tokens[j].text) == param.name
+                                && !matches!(tokens[j - 1].text, "." | "::")
+                        });
+                        matched.then_some(param.line)
+                    })
+                });
+                if let Some(report_line) = param_line {
+                    item.skip_lock_until = stmt_end;
+                    if guard_var != "_" {
+                        item.active_guards.push(ActiveGuard {
+                            guard_var: Some(guard_var.to_owned()),
+                            line: report_line,
+                            depth: item.brace_depth,
+                        });
+                    }
+                    continue;
+                }
+            }
+
             if token.text == "await" && tokens[i - 1].text == "." {
+                for guard in &item.active_guards {
+                    if is_production(guard.line) {
+                        result.lock_lines.insert(guard.line);
+                    }
+                }
                 result.lock_lines.extend(
-                    params
+                    item.known_lock_params
                         .iter()
                         .filter(|param| param.may_hold_guard && is_production(param.line))
                         .map(|param| param.line),
                 );
-            } else if let Some(receiver) = lock_receiver(&tokens, i, item.body.start) {
-                for param in params {
-                    param.may_hold_guard |= receiver.clone().any(|j| {
-                        ident_name(tokens[j].text) == param.name
-                            && !matches!(tokens[j - 1].text, "." | "::")
-                    });
-                }
-            } else if !matches!(tokens[i - 1].text, "." | "::")
-                && tokens
-                    .get(i + 1)
-                    .is_some_and(|next| matches!(next.text, "," | ")" | ";" | "]" | "}"))
-            {
-                // A lock passed to a helper or bound to a local can yield a guard there.
-                for param in params {
-                    param.may_hold_guard |= ident_name(token.text) == param.name;
+            } else if i >= item.skip_lock_until {
+                if let Some(receiver) = lock_receiver(&tokens, i, item.body.start) {
+                    for param in &mut item.known_lock_params {
+                        param.may_hold_guard |= receiver.clone().any(|j| {
+                            ident_name(tokens[j].text) == param.name
+                                && !matches!(tokens[j - 1].text, "." | "::")
+                        });
+                    }
+                } else if !item.known_lock_params.is_empty()
+                    && !matches!(tokens[i - 1].text, "." | "::")
+                    && tokens
+                        .get(i + 1)
+                        .is_some_and(|next| matches!(next.text, "," | ")" | ";" | "]" | "}"))
+                {
+                    // A lock passed to a helper or bound to a local can yield a guard there.
+                    for param in &mut item.known_lock_params {
+                        param.may_hold_guard |= ident_name(token.text) == param.name;
+                    }
                 }
             }
         }
@@ -94,7 +182,104 @@ impl AsyncFunctions {
 }
 
 fn is_sync_lock_path(code: &str) -> bool {
-    code.starts_with("std::sync::Mutex") || code.starts_with("std::sync::RwLock")
+    code.starts_with("std::sync::Mutex")
+        || code.starts_with("std::sync::RwLock")
+        || code.starts_with("parking_lot::Mutex")
+        || code.starts_with("parking_lot::RwLock")
+}
+
+fn is_blocking_std_path(code: &str) -> bool {
+    code.starts_with("std::thread::sleep")
+        || code.starts_with("std::fs::")
+        || code.starts_with("std::net::TcpStream")
+        || code.starts_with("std::net::TcpListener")
+        || code.starts_with("std::net::UdpSocket")
+}
+
+fn async_block_brace(tokens: &[Token<'_>], async_idx: usize) -> Option<usize> {
+    let next = tokens.get(async_idx + 1)?;
+    if next.text == "{" && next.next > async_idx + 1 {
+        return Some(async_idx + 1);
+    }
+    if next.text == "move"
+        && let Some(brace) = tokens.get(async_idx + 2)
+        && brace.text == "{"
+        && brace.next > async_idx + 2
+    {
+        return Some(async_idx + 2);
+    }
+    None
+}
+
+fn dropped_ident<'a>(tokens: &[Token<'a>], drop_idx: usize) -> Option<&'a str> {
+    let open = tokens.get(drop_idx + 1)?;
+    if open.text != "(" {
+        return None;
+    }
+    let arg = tokens.get(drop_idx + 2)?;
+    let close = tokens.get(drop_idx + 3)?;
+    if close.text == ")" && arg.text.starts_with(ident_char) {
+        Some(ident_name(arg.text))
+    } else {
+        None
+    }
+}
+
+fn let_lock_binding<'a>(
+    tokens: &[Token<'a>],
+    let_idx: usize,
+    body_end: usize,
+) -> Option<(&'a str, usize, usize)> {
+    let mut i = let_idx + 1;
+    if tokens.get(i)?.text == "mut" {
+        i += 1;
+    }
+    let var = tokens.get(i)?;
+    if !var.text.starts_with(ident_char) {
+        return None;
+    }
+    let var_name = ident_name(var.text);
+    i += 1;
+    // Skip optional type annotation `: Type` before `=`.
+    let mut eq_idx = None;
+    while i < body_end {
+        match tokens[i].text {
+            "=" => {
+                eq_idx = Some(i);
+                break;
+            }
+            ";" | "{" | "}" => return None,
+            _ => i = tokens[i].next,
+        }
+    }
+    let mut scan = eq_idx? + 1;
+    let mut found_lock = None;
+    let mut stmt_end = body_end;
+    while scan < body_end {
+        match tokens[scan].text {
+            ";" => {
+                stmt_end = scan + 1;
+                break;
+            }
+            "{" | "}" => {
+                stmt_end = scan;
+                break;
+            }
+            _ => {
+                if found_lock.is_none()
+                    && matches!(
+                        ident_name(tokens[scan].text),
+                        "lock" | "try_lock" | "read" | "try_read" | "write" | "try_write"
+                    )
+                    && tokens.get(scan + 1).is_some_and(|t| t.text == "(")
+                {
+                    found_lock = Some(scan);
+                }
+                scan += 1;
+            }
+        }
+    }
+    found_lock.map(|lock_idx| (var_name, lock_idx, stmt_end))
 }
 
 struct Token<'a> {
@@ -228,10 +413,19 @@ fn after_generics(tokens: &[Token<'_>], mut i: usize) -> Option<usize> {
     }
 }
 
-struct Function<'a> {
+struct ActiveGuard {
+    guard_var: Option<String>,
+    line: usize,
+    depth: usize,
+}
+
+struct Frame<'a> {
     body: Range<usize>,
-    // A local synchronous item masks the enclosing async context.
-    params: Option<Vec<LockParam<'a>>>,
+    is_async: bool,
+    known_lock_params: Vec<LockParam<'a>>,
+    active_guards: Vec<ActiveGuard>,
+    brace_depth: usize,
+    skip_lock_until: usize,
 }
 
 fn function_ranges(tokens: &[Token<'_>], keyword: usize) -> Option<(Range<usize>, Range<usize>)> {
@@ -380,6 +574,19 @@ fn lock_params<'a>(tokens: &[Token<'a>], range: Range<usize>) -> Vec<LockParam<'
                 });
                 name = None;
             }
+            "parking_lot" | "r#parking_lot"
+                if let Some(binding) = name
+                    && tokens.get(i + 1..i + 3).is_some_and(|path| {
+                        path[0].text == "::" && matches!(path[1].text, "Mutex" | "RwLock")
+                    }) =>
+            {
+                params.push(LockParam {
+                    name: ident_name(binding),
+                    line: token.line,
+                    may_hold_guard: false,
+                });
+                name = None;
+            }
             _ => {}
         }
         // A lock mentioned only in a const block or array length isn't a lock parameter.
@@ -402,5 +609,62 @@ mod tests {
             let functions = AsyncFunctions::scan(&[source.to_owned()], &[], |_| true);
             assert_eq!(functions.has_async_fn, expected);
         }
+    }
+
+    #[test]
+    fn scans_async_blocks_parking_lot_blocking_net_and_respects_drop_and_scope() {
+        let src: Vec<String> = [
+            "pub fn spawn_work(m: std::sync::Arc<parking_lot::Mutex<u32>>) {",
+            "    tokio::spawn(async move {",
+            "        let guard = m.lock();",
+            "        work().await;",
+            "        let _ = *guard;",
+            "    });",
+            "}",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let scanned = AsyncFunctions::scan(&src, &[], |_| true);
+        assert!(scanned.lock_lines.contains(&0), "{:?}", scanned.lock_lines);
+
+        // Explicit drop and scoped guard before .await must NOT flag.
+        let safe_src: Vec<String> = [
+            "pub async fn safe(m: &std::sync::Mutex<u32>) {",
+            "    {",
+            "        let _g = m.lock();",
+            "    }",
+            "    let g2 = m.lock();",
+            "    drop(g2);",
+            "    work().await;",
+            "}",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let safe = AsyncFunctions::scan(&safe_src, &[], |_| true);
+        assert!(safe.lock_lines.is_empty(), "{:?}", safe.lock_lines);
+
+        // Blocking sleep and std::net in async block are flagged; sync helper is not.
+        let blocking_src: Vec<String> = [
+            "pub fn sync_helper() {",
+            "    std::thread::sleep(std::time::Duration::from_millis(1));",
+            "    let _ = std::net::TcpStream::connect(\"127.0.0.1:80\");",
+            "}",
+            "pub fn run_async() {",
+            "    let _f = async {",
+            "        std::thread::sleep(std::time::Duration::from_millis(1));",
+            "        let _ = std::net::TcpStream::connect(\"127.0.0.1:80\");",
+            "    };",
+            "}",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let blocked = AsyncFunctions::scan(&blocking_src, &[], |_| true);
+        assert!(!blocked.blocking_lines.contains(&1));
+        assert!(!blocked.blocking_lines.contains(&2));
+        assert!(blocked.blocking_lines.contains(&6));
+        assert!(blocked.blocking_lines.contains(&7));
     }
 }
