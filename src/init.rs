@@ -7,6 +7,8 @@ use crate::cli::{ApplyMode, ArgCursor, OutputMode, OverwriteMode};
 use crate::fs_util::{has_gitignore_entry, iso8601_now, resolve_cwd};
 use crate::json::JsonValue;
 
+pub(crate) mod templates;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HooksMode {
     None,
@@ -21,6 +23,8 @@ pub struct InitOptions {
     pub linker: Option<String>,
     pub ci: Option<String>,
     pub hooks: HooksMode,
+    pub bacon: bool,
+    pub workspace_hack: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -86,8 +90,9 @@ pub(crate) fn validate_init_flags(linker: Option<&str>, ci: Option<&str>) -> Res
     }
     if let Some(ci) = ci
         && ci != "github"
+        && ci != "gitlab"
     {
-        return Err(format!("Invalid --ci '{ci}'. Valid: github"));
+        return Err(format!("Invalid --ci '{ci}'. Valid: github, gitlab"));
     }
     Ok(())
 }
@@ -122,11 +127,12 @@ pub fn plan_init(opts: &InitOptions) -> InitReport {
 
     if let Some(ci) = &opts.ci
         && ci != "github"
+        && ci != "gitlab"
     {
         return InitReport {
             status: "error".to_owned(),
             exit_code: 2,
-            error: Some(format!("Invalid --ci '{ci}'. Valid: github")),
+            error: Some(format!("Invalid --ci '{ci}'. Valid: github, gitlab")),
             applied: false,
             cwd,
             actions: Vec::new(),
@@ -191,22 +197,40 @@ pub fn plan_init(opts: &InitOptions) -> InitReport {
 
     if opts.ci.as_deref() == Some("github") {
         let ci_path = cwd.join(".github").join("workflows").join("ci.yml");
-        let exists = ci_path.exists();
-        if exists && !force {
-            actions.push(InitAction {
-                action_type: "skip".to_owned(),
-                path: ci_path,
-                reason: Some("already exists".to_owned()),
-                content: None,
-            });
-        } else {
-            actions.push(InitAction {
-                action_type: if exists { "overwrite" } else { "create" }.to_owned(),
-                path: ci_path,
-                reason: None,
-                content: Some(CI_YML.to_owned()),
-            });
+        actions.push(templates::file_action(ci_path, CI_YML, opts.overwrite));
+    } else if opts.ci.as_deref() == Some("gitlab") {
+        let ci_path = cwd.join(".gitlab-ci.yml");
+        actions.push(templates::file_action(
+            ci_path,
+            templates::GITLAB_CI_YML,
+            opts.overwrite,
+        ));
+    }
+
+    if opts.bacon {
+        actions.push(templates::file_action(
+            cwd.join("bacon.toml"),
+            templates::BACON_TOML,
+            opts.overwrite,
+        ));
+    }
+
+    if opts.workspace_hack {
+        if !is_workspace {
+            return InitReport {
+                status: "error".to_owned(),
+                exit_code: 2,
+                error: Some("--workspace-hack requires a Cargo workspace ([workspace])".to_owned()),
+                applied: false,
+                cwd,
+                actions: Vec::new(),
+            };
         }
+        actions.extend(templates::plan_workspace_hack_actions(
+            &cwd,
+            &cargo_toml,
+            opts.overwrite,
+        ));
     }
 
     if let Some(linker) = opts.linker.as_deref()
@@ -485,12 +509,14 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut linker: Option<String> = None;
     let mut ci: Option<String> = None;
     let mut hooks = HooksMode::None;
+    let mut bacon = false;
+    let mut workspace_hack = false;
 
     let mut cur = ArgCursor::new(args);
     while let Some(arg) = cur.next_arg() {
         if arg == "-h" || arg == "--help" {
             println!(
-                "Usage: ohmyrust init [--cwd <dir>] [--apply | --dry-run | --check] [--force] [--linker mold|lld] [--ci github] [--hooks] [--json]"
+                "Usage: ohmyrust init [--cwd <dir>] [--apply | --dry-run | --check] [--force] [--linker mold|lld] [--ci github|gitlab] [--bacon] [--workspace-hack] [--hooks] [--json]"
             );
             return 0;
         } else if arg == "--apply" {
@@ -504,6 +530,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             overwrite = OverwriteMode::Force;
         } else if arg == "--hooks" {
             hooks = HooksMode::InstallPreCommit;
+        } else if arg == "--bacon" {
+            bacon = true;
+        } else if arg == "--workspace-hack" {
+            workspace_hack = true;
         } else if arg == "--json" {
             mode = OutputMode::Json;
         } else if let Some(val) = cur.match_value(arg, "--cwd") {
@@ -520,17 +550,24 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     let mut report = plan_init(&InitOptions {
-        cwd,
+        cwd: cwd.clone(),
         apply,
         overwrite,
         linker,
         ci,
         hooks,
+        bacon,
+        workspace_hack,
     });
 
-    if check_mode && report.exit_code == 0 && report.has_drift() {
-        report.status = "drift".to_owned();
-        report.exit_code = 2;
+    if check_mode && report.exit_code == 0 {
+        report
+            .actions
+            .extend(templates::detect_template_drift(&cwd));
+        if report.has_drift() {
+            report.status = "drift".to_owned();
+            report.exit_code = 2;
+        }
     }
 
     match mode {
