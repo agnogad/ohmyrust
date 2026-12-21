@@ -204,6 +204,8 @@ fn init_scaffolds_files_idempotently_and_rejects_invalid_options() {
         linker: Some("gold".to_owned()),
         ci: None,
         hooks: HooksMode::None,
+        bacon: false,
+        workspace_hack: false,
     });
     assert_eq!(bad_linker.exit_code, 2);
 
@@ -212,8 +214,10 @@ fn init_scaffolds_files_idempotently_and_rejects_invalid_options() {
         apply: ApplyMode::DryRun,
         overwrite: OverwriteMode::Preserve,
         linker: None,
-        ci: Some("gitlab".to_owned()),
+        ci: Some("circleci".to_owned()),
         hooks: HooksMode::None,
+        bacon: false,
+        workspace_hack: false,
     });
     assert_eq!(bad_ci.exit_code, 2);
 
@@ -224,6 +228,8 @@ fn init_scaffolds_files_idempotently_and_rejects_invalid_options() {
         linker: Some("mold".to_owned()),
         ci: Some("github".to_owned()),
         hooks: HooksMode::None,
+        bacon: false,
+        workspace_hack: false,
     });
     assert_eq!(applied.exit_code, 0);
     assert!(tmp.0.join("clippy.toml").exists());
@@ -246,6 +252,8 @@ fn init_scaffolds_files_idempotently_and_rejects_invalid_options() {
         linker: Some("mold".to_owned()),
         ci: Some("github".to_owned()),
         hooks: HooksMode::None,
+        bacon: false,
+        workspace_hack: false,
     });
     assert!(second.actions.iter().all(|a| a.action_type == "skip"));
 }
@@ -266,6 +274,8 @@ fn init_supports_workspace_lints() {
         linker: None,
         ci: None,
         hooks: HooksMode::None,
+        bacon: false,
+        workspace_hack: false,
     });
     assert_eq!(res.exit_code, 0);
     let cargo = fs::read_to_string(tmp.0.join("Cargo.toml")).expect("read Cargo.toml");
@@ -835,6 +845,8 @@ fn deps_timings_mcp_sarif_hooks_and_resolve_wrapper_work() {
         linker: None,
         ci: None,
         hooks: HooksMode::InstallPreCommit,
+        bacon: false,
+        workspace_hack: false,
     });
     assert_eq!(init_hooks.exit_code, 0);
     assert!(tmp.0.join(".git/hooks/pre-commit").exists());
@@ -1586,6 +1598,8 @@ fn inline_waiver_and_post_edit_hook_work() {
         linker: None,
         ci: None,
         hooks: ohmyrust::init::HooksMode::InstallPreCommit,
+        bacon: false,
+        workspace_hack: false,
     });
     assert_eq!(init_res.exit_code, 0);
     let hook =
@@ -3633,4 +3647,69 @@ fn clean_analyze_reports_stale_dep_info_without_removing_files() {
     assert!(text.contains("deps") && text.contains("top_artifacts"));
     assert!(!run(&["--apply"]).status.success());
     assert!(deps.join("libdemo_util-abc.rlib").exists());
+}
+
+#[test]
+fn scaffold_and_init_support_gitlab_bacon_workspace_hack_and_drift() {
+    let dir = TempGuard(temp_dir("scaffold-gitlab-bacon-hakari"));
+    let dir_str = dir.0.to_string_lossy().into_owned();
+
+    // 1. ohmyrust new cli demo --ci gitlab --bacon
+    let cli_out = Command::new(ohmyrust_bin())
+        .args([
+            "new", "cli", "demo", "--dir", &dir_str, "--ci", "gitlab", "--bacon",
+        ])
+        .output()
+        .expect("run new cli");
+    assert!(
+        cli_out.status.success(),
+        "new cli failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let demo_dir = dir.0.join("demo");
+    let gitlab = fs::read_to_string(demo_dir.join(".gitlab-ci.yml")).expect("read .gitlab-ci.yml");
+    assert!(gitlab.contains("CARGO_HOME") && gitlab.contains("ohmyrust audit --strict"));
+    let bacon = fs::read_to_string(demo_dir.join("bacon.toml")).expect("read bacon.toml");
+    assert!(bacon.contains("[jobs.clippy]") && bacon.contains("[jobs.audit]"));
+
+    // 2. init --check passes cleanly, then exits 2 when .gitlab-ci.yml or bacon.toml drifts.
+    let demo_str = demo_dir.to_string_lossy().into_owned();
+    let clean = Command::new(ohmyrust_bin())
+        .args(["init", "--cwd", &demo_str, "--check"])
+        .output()
+        .expect("init --check clean");
+    assert!(clean.status.success(), "expected clean init --check");
+
+    fs::write(demo_dir.join("bacon.toml"), "default_job = \"custom\"\n").expect("mutate bacon");
+    let drifted = Command::new(ohmyrust_bin())
+        .args(["init", "--cwd", &demo_str, "--check"])
+        .output()
+        .expect("init --check drift");
+    assert_eq!(drifted.status.code(), Some(2));
+
+    // 3. ohmyrust new workspace ws --workspace-hack
+    let ws_out = Command::new(ohmyrust_bin())
+        .args([
+            "new",
+            "workspace",
+            "ws",
+            "--dir",
+            &dir_str,
+            "--workspace-hack",
+        ])
+        .output()
+        .expect("run new workspace");
+    assert!(
+        ws_out.status.success(),
+        "new workspace failed: {}",
+        String::from_utf8_lossy(&ws_out.stderr)
+    );
+    let ws_dir = dir.0.join("ws");
+    assert!(ws_dir.join("crates/workspace-hack/Cargo.toml").is_file());
+    assert!(ws_dir.join(".config/hakari.toml").is_file());
+    let root_cargo = fs::read_to_string(ws_dir.join("Cargo.toml")).expect("read root Cargo.toml");
+    assert!(root_cargo.contains("\"crates/workspace-hack\""));
+    let core_cargo =
+        fs::read_to_string(ws_dir.join("crates/core/Cargo.toml")).expect("read core Cargo.toml");
+    assert!(core_cargo.contains("workspace-hack ="));
 }
