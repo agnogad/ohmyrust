@@ -262,6 +262,23 @@ fn execute_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> Result<JsonVa
                         secs as u64
                     }
                 });
+            let min_coverage = match args.get("min_coverage") {
+                Some(JsonValue::Number(n)) if n.is_finite() && (0.0..=100.0).contains(n) => {
+                    Some(*n)
+                }
+                Some(JsonValue::Integer(i)) if (0..=100).contains(i) =>
+                {
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "percentage integer is bounded to 0..=100 and exact in f64"
+                    )]
+                    Some(*i as f64)
+                }
+                Some(_) => {
+                    return Err("min_coverage must be a number between 0 and 100".to_owned());
+                }
+                None => None,
+            };
             run_gate(&GateOptions {
                 cwd: cwd.clone(),
                 strict,
@@ -270,6 +287,8 @@ fn execute_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> Result<JsonVa
                 fail_fast: arg_bool(args, "fail_fast").unwrap_or(false),
                 verify_unsafe: arg_bool(args, "verify_unsafe").unwrap_or(false),
                 receipt_path,
+                coverage: arg_bool(args, "coverage").unwrap_or(false) || min_coverage.is_some(),
+                min_coverage,
             })
             .to_json()
         }

@@ -31,6 +31,21 @@ fn int_field(obj: &JsonValue, key: &str) -> Option<i64> {
     }
 }
 
+fn float_field(obj: &JsonValue, key: &str) -> Option<f64> {
+    match obj.as_object()?.get(key)? {
+        JsonValue::Number(n) if n.is_finite() => Some(*n),
+        JsonValue::Integer(i) =>
+        {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "percentage integers are bounded and exact in f64"
+            )]
+            Some(*i as f64)
+        }
+        _ => None,
+    }
+}
+
 fn escape_md_cell(s: &str) -> String {
     sanitize_terminal_text(s)
         .replace('|', "\\|")
@@ -58,6 +73,9 @@ fn format_human_receipt(val: &JsonValue) -> String {
     ));
     if let Some(rustc) = str_field(val, "rustc_version") {
         lines.push(format!("  rustc: {}", sanitize_terminal_text(rustc)));
+    }
+    if let Some(cov) = float_field(val, "coverage_pct") {
+        lines.push(format!("  coverage: {cov:.2}%"));
     }
     if let Some(taint_arr) = val
         .as_object()
@@ -126,6 +144,9 @@ pub fn format_markdown_receipt(val: &JsonValue) -> String {
     lines.push(format!("| Cargo.lock Hash | `{lock_hash}` |"));
     if let Some(rustc) = str_field(val, "rustc_version") {
         lines.push(format!("| rustc | `{}` |", escape_md_cell(rustc)));
+    }
+    if let Some(cov) = float_field(val, "coverage_pct") {
+        lines.push(format!("| Coverage | `{cov:.2}%` |"));
     }
 
     if let Some(taint_arr) = val
@@ -249,6 +270,13 @@ pub fn format_markdown_diff(diff_val: &JsonValue) -> String {
         lines.push(format!(
             "| {label} | {} | `{status}` |",
             format_delta(delta)
+        ));
+    }
+    if let Some(cov_delta) = float_field(diff_val, "coverage_delta_pct") {
+        let status = if cov_delta < 0.0 { "REGRESSED" } else { "OK" };
+        let sign = if cov_delta > 0.0 { "+" } else { "" };
+        lines.push(format!(
+            "| Coverage (%) | {sign}{cov_delta:.2}% | `{status}` |"
         ));
     }
 
@@ -447,5 +475,27 @@ mod tests {
         let md_ok = format_markdown_diff(&clean_diff);
         assert!(md_ok.contains("### ohmyrust Receipt Diff — OK"));
         assert!(md_ok.contains("| Waived rules | 0 | `OK` |"));
+    }
+
+    #[test]
+    fn diff_detects_coverage_regression_in_json_and_markdown() {
+        let base = BASE_RECEIPT.replace(
+            "\"tainted\": false,",
+            "\"tainted\": false, \"coverage_pct\": 85.0,",
+        );
+        let head = BASE_RECEIPT.replace(
+            "\"tainted\": false,",
+            "\"tainted\": false, \"coverage_pct\": 81.25,",
+        );
+        let diff = diff_receipts_json(&base, &head).expect("diff succeeds");
+        assert_eq!(
+            diff.as_object().and_then(|o| o.get("regressed")),
+            Some(&crate::json::JsonValue::Bool(true))
+        );
+        let md = format_markdown_diff(&diff);
+        assert!(
+            md.contains("| Coverage (%) | -3.75% | `REGRESSED` |"),
+            "{md}"
+        );
     }
 }

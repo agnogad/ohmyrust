@@ -8,7 +8,7 @@ use crate::fs_util::{
     probe_command, resolve_cwd, run_command_with_timeout, sanitize_terminal_text, tail_chars,
     write_stdout_line,
 };
-use crate::json::{JsonValue, parse_json};
+use crate::json::JsonValue;
 use crate::receipt::{
     VerificationReceipt, build_receipt, collect_code_metrics, write_receipt_file,
 };
@@ -36,61 +36,11 @@ impl PartialEq<&str> for GateStatus {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct GateOverrides {
-    fmt_args: Option<Vec<String>>,
-    clippy_args: Option<Vec<String>>,
-    test_args: Option<Vec<String>>,
-    timeout_secs: Option<u64>,
-}
+#[path = "gate_diagnostics.rs"]
+pub mod diagnostics;
 
-pub(crate) fn load_gate_overrides(cwd: &Path) -> GateOverrides {
-    let Ok(raw) = fs::read_to_string(cwd.join(".ohmyrust").join("project.json")) else {
-        return GateOverrides::default();
-    };
-    let Ok(val) = parse_json(&raw) else {
-        return GateOverrides::default();
-    };
-    let Some(obj) = val.as_object() else {
-        return GateOverrides::default();
-    };
-    let read_str_list = |key: &str| -> Option<Vec<String>> {
-        let items: Vec<String> = obj
-            .get(key)?
-            .as_array()?
-            .iter()
-            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-            .collect();
-        if items.is_empty() { None } else { Some(items) }
-    };
-    // A gate_timeout_secs of 0 or a non-integer is ignored, as an absent key is:
-    // the gate keeps its built-in default rather than failing before it runs.
-    let timeout_secs = obj
-        .get("gate_timeout_secs")
-        .and_then(|v| match v {
-            JsonValue::Integer(n) => u64::try_from(*n).ok(),
-            JsonValue::Number(n) => {
-                if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 {
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "verified finite non-negative integer via is_finite, fract() == 0.0, and >= 1.0"
-                    )]
-                    Some(*n as u64)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        })
-        .filter(|secs| *secs >= 1);
-    GateOverrides {
-        fmt_args: read_str_list("fmt_args"),
-        clippy_args: read_str_list("clippy_args"),
-        test_args: read_str_list("test_args"),
-        timeout_secs,
-    }
-}
+pub(crate) use diagnostics::{GateOverrides, load_gate_overrides};
+pub use diagnostics::{parse_cargo_deny_json, parse_cargo_machete_output, parse_llvm_cov_summary};
 
 /// The gate timeout in seconds: the CLI or MCP value when one is given,
 /// else `.ohmyrust/project.json`'s `gate_timeout_secs`, else 120.
@@ -110,6 +60,8 @@ pub struct GateOptions {
     pub fail_fast: bool,
     pub verify_unsafe: bool,
     pub receipt_path: Option<PathBuf>,
+    pub coverage: bool,
+    pub min_coverage: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +83,7 @@ pub struct GateReport {
     pub status: GateStatus,
     pub exit_code: i32,
     pub score: Option<u32>,
+    pub coverage_pct: Option<f64>,
     pub cwd: PathBuf,
     pub error: Option<String>,
     pub gates: Vec<GateStep>,
@@ -222,6 +175,7 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
             status: GateStatus::Fail,
             exit_code: 2,
             score: None,
+            coverage_pct: None,
             error: Some(format!("No Cargo.toml in {}", cwd.display())),
             cwd,
             gates: Vec::new(),
@@ -375,31 +329,27 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
         && cwd.join("deny.toml").exists()
         && !(opts.fail_fast && has_failed(&gates))
     {
-        if probe_command("cargo", &["deny", "--version"]).is_some() {
-            gates.push(run_check(
-                "deny",
-                "cargo",
-                &["deny", "check"],
-                &cwd,
-                opts.timeout_secs,
-            ));
-        } else {
-            gates.push(degraded_step("deny", "cargo-deny not installed"));
-        }
+        gates.push(diagnostics::run_deny_step(&cwd, opts.timeout_secs));
     }
 
     if !is_skipped("machete") && !(opts.fail_fast && has_failed(&gates)) {
-        if probe_command("cargo", &["machete", "--version"]).is_some() {
-            gates.push(run_check(
-                "machete",
-                "cargo",
-                &["machete"],
-                &cwd,
-                opts.timeout_secs,
-            ));
-        } else {
-            gates.push(degraded_step("machete", "cargo-machete not installed"));
-        }
+        gates.push(diagnostics::run_machete_step(&cwd, opts.timeout_secs));
+    }
+
+    let effective_min_coverage = opts.min_coverage.or(overrides.min_coverage_pct);
+    let mut coverage_pct: Option<f64> = None;
+    if (opts.coverage || effective_min_coverage.is_some())
+        && !is_skipped("coverage")
+        && !(opts.fail_fast && has_failed(&gates))
+    {
+        let (step, pct) = diagnostics::run_coverage_step(
+            &cwd,
+            opts.timeout_secs,
+            opts.strict,
+            effective_min_coverage,
+        );
+        coverage_pct = pct;
+        gates.push(step);
     }
 
     let metrics = collect_code_metrics(&cwd);
@@ -466,7 +416,7 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
         }
     }
 
-    let receipt = build_receipt(
+    let mut receipt = build_receipt(
         &cwd,
         &gates,
         &opts.skip,
@@ -474,6 +424,7 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
         &metrics,
         &unsafe_verification,
     );
+    receipt.coverage_pct = coverage_pct;
     if let Some(ref rpath) = opts.receipt_path {
         let resolved: std::borrow::Cow<'_, Path> = if rpath.is_absolute() {
             std::borrow::Cow::Borrowed(rpath.as_path())
@@ -515,6 +466,7 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
         status,
         exit_code,
         score: audit_score,
+        coverage_pct,
         cwd,
         error: None,
         gates,
@@ -608,6 +560,9 @@ impl GateReport {
             ),
             ("gates", JsonValue::Array(gates_json)),
         ];
+        if let Some(pct) = self.coverage_pct {
+            root_pairs.push(("coverage_pct", JsonValue::Number(pct)));
+        }
         if let Some(ref receipt) = self.receipt {
             root_pairs.push(("receipt", receipt.to_json()));
         }
@@ -624,13 +579,15 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut fail_fast = false;
     let mut verify_unsafe = false;
     let mut receipt_path: Option<PathBuf> = None;
+    let mut coverage = false;
+    let mut min_coverage: Option<f64> = None;
 
     let mut cur = ArgCursor::new(args);
     let mut cli_err: Option<String> = None;
     while let Some(arg) = cur.next_arg() {
         if arg == "-h" || arg == "--help" {
             println!(
-                "Usage: ohmyrust gate [--cwd <dir>] [--strict] [--timeout <secs>] [--skip <steps>] [--fail-fast] [--verify-unsafe] [--receipt [path]] [--json]"
+                "Usage: ohmyrust gate [--cwd <dir>] [--strict] [--timeout <secs>] [--skip <steps>] [--fail-fast] [--verify-unsafe] [--coverage] [--min-coverage <0-100>] [--receipt [path]] [--json]"
             );
             return 0;
         } else if arg == "--json" {
@@ -641,6 +598,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             fail_fast = true;
         } else if arg == "--verify-unsafe" {
             verify_unsafe = true;
+        } else if arg == "--coverage" {
+            coverage = true;
         } else if arg == "--receipt" {
             let val = cur
                 .take_optional_positional()
@@ -694,6 +653,26 @@ pub fn run_cli(args: &[String]) -> i32 {
                     break;
                 }
             }
+            match required_value(&mut cur, arg, "--min-coverage") {
+                Ok(Some(val)) => {
+                    let Ok(pct) = val.parse::<f64>() else {
+                        cli_err = Some(format!("Invalid --min-coverage '{val}'"));
+                        break;
+                    };
+                    if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                        cli_err = Some("--min-coverage must be between 0 and 100".to_owned());
+                        break;
+                    }
+                    min_coverage = Some(pct);
+                    coverage = true;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    cli_err = Some(err);
+                    break;
+                }
+            }
             cli_err = Some(format!("Unknown argument '{arg}'"));
             break;
         }
@@ -710,6 +689,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "doctest",
         "deny",
         "machete",
+        "coverage",
         "unsafe_verify",
     ];
     let cli_err = cli_err.or_else(|| {
@@ -741,6 +721,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         fail_fast,
         verify_unsafe,
         receipt_path,
+        coverage,
+        min_coverage,
     });
 
     match mode {
