@@ -7,6 +7,7 @@ use crate::audit_anti_cheat::{
     extract_reason_literal, has_inline_waiver, inspect_safety_comment, is_trivial_reason,
 };
 use crate::audit_async::AsyncFunctions;
+use crate::audit_cache::{CacheMode, path_matches_members, resolve_member_prefixes, scan_rs_files};
 use crate::audit_cargo::{
     audit_cargo_tomls, has_unbounded_channel, is_waived, load_waivers_with_findings,
 };
@@ -96,6 +97,28 @@ pub struct AuditOptions {
     pub exclude: Vec<String>,
     pub rules_filter: Vec<String>,
     pub changed_only: bool,
+    pub members: Vec<String>,
+    pub no_cache: bool,
+}
+
+impl Default for AuditOptions {
+    fn default() -> Self {
+        Self {
+            cwd: PathBuf::from("."),
+            strict: StrictMode::Normal,
+            exclude: Vec::new(),
+            rules_filter: Vec::new(),
+            changed_only: false,
+            members: Vec::new(),
+            no_cache: false,
+        }
+    }
+}
+
+/// Validate requested `--member` names against the Cargo workspace at `cwd`.
+pub fn validate_members(cwd: &Path, members: &[String]) -> Result<Vec<String>, String> {
+    let cwd = resolve_cwd(Some(cwd));
+    resolve_member_prefixes(&cwd, members)
 }
 
 #[derive(Debug, Clone)]
@@ -608,6 +631,7 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
 pub fn run_audit(opts: &AuditOptions) -> AuditReport {
     let cwd = resolve_cwd(Some(&opts.cwd));
     let exclude = merge_excludes(&opts.exclude, &cwd);
+    let member_prefixes = resolve_member_prefixes(&cwd, &opts.members).unwrap_or_default();
     let changed_filter = if opts.changed_only {
         collect_changed_rel_paths(&cwd)
     } else {
@@ -623,6 +647,13 @@ pub fn run_audit(opts: &AuditOptions) -> AuditReport {
         &exclude,
         &mut rs_files,
     );
+    rs_files.sort();
+    if !member_prefixes.is_empty() {
+        rs_files.retain(|f| {
+            let rel = normalize_rel(&cwd, f);
+            path_matches_members(&rel, &member_prefixes)
+        });
+    }
     if let Some(ref changed) = changed_filter {
         rs_files.retain(|f| {
             let rel = normalize_rel(&cwd, f);
@@ -631,65 +662,35 @@ pub fn run_audit(opts: &AuditOptions) -> AuditReport {
     }
 
     let mut raw_findings = audit_cargo_tomls(&cwd, &exclude);
+    if !member_prefixes.is_empty() {
+        raw_findings.retain(|f| path_matches_members(&f.file, &member_prefixes));
+    }
     if let Some(ref changed) = changed_filter {
         raw_findings.retain(|f| changed.iter().any(|c| c == &f.file));
     }
 
-    let mut lines_scanned = 0_usize;
-    let mut production_lines_scanned = 0_usize;
-    let mut waived_count = 0_usize;
-    if rs_files.len() >= 8 {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(rs_files.len());
-        let chunk_size = rs_files.len().div_ceil(workers);
-        let chunk_results: Vec<(usize, usize, usize, Vec<Finding>)> = std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for chunk in rs_files.chunks(chunk_size) {
-                let cwd_ref = &cwd;
-                handles.push(s.spawn(move || {
-                    let mut local_lines = 0_usize;
-                    let mut local_production_lines = 0_usize;
-                    let mut local_waived = 0_usize;
-                    let mut local_findings = Vec::new();
-                    for file in chunk {
-                        let rel = normalize_rel(cwd_ref, file);
-                        let (ff, iw, lc, pc) = audit_file_with_inline(file, &rel);
-                        local_lines += lc;
-                        local_production_lines += pc;
-                        local_waived += iw;
-                        local_findings.extend(ff);
-                    }
-                    (
-                        local_lines,
-                        local_production_lines,
-                        local_waived,
-                        local_findings,
-                    )
-                }));
-            }
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-        for (l, p, w, f) in chunk_results {
-            lines_scanned += l;
-            production_lines_scanned += p;
-            waived_count += w;
-            raw_findings.extend(f);
-        }
-    } else {
-        for file in &rs_files {
-            let rel = normalize_rel(&cwd, file);
-            let (file_findings, inline_waived, lc, pc) = audit_file_with_inline(file, &rel);
-            lines_scanned += lc;
-            production_lines_scanned += pc;
-            waived_count += inline_waived;
-            raw_findings.extend(file_findings);
-        }
-    }
-
     let (waivers, project_waiver_findings, expired_waiver_count) = load_waivers_with_findings(&cwd);
+    let cache_mode = if opts.no_cache {
+        CacheMode::Disabled
+    } else {
+        CacheMode::Enabled
+    };
+    let scan = scan_rs_files(
+        &cwd,
+        &rs_files,
+        &waivers,
+        cache_mode,
+        audit_file_with_inline,
+    );
+    let lines_scanned = scan.lines_scanned;
+    let production_lines_scanned = scan.production_lines_scanned;
+    let mut waived_count = scan.inline_waived;
+    raw_findings.extend(scan.findings);
+
     raw_findings.extend(project_waiver_findings);
+    if !member_prefixes.is_empty() {
+        raw_findings.retain(|f| path_matches_members(&f.file, &member_prefixes));
+    }
     if let Some(ref changed) = changed_filter {
         raw_findings.retain(|f| changed.iter().any(|c| c == &f.file));
     }

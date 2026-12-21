@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::audit::{AuditOptions, run_audit};
 use crate::audit_strip::strip_comments_and_strings;
-use crate::cli::{ApplyMode, ArgCursor, OutputMode, OverwriteMode, StrictMode, required_value};
+use crate::cli::{ApplyMode, ArgCursor, OutputMode, OverwriteMode, required_value};
 use crate::fs_util::{atomic_write, resolve_cwd, run_command_with_timeout, tail_chars};
 use crate::init::{HooksMode, InitOptions, plan_init};
 use crate::json::JsonValue;
@@ -600,10 +600,7 @@ pub fn run_fix_with_options(opts: &FixOptions) -> FixReport {
     // 4. Re-run static audit to report remaining score.
     let audit = run_audit(&AuditOptions {
         cwd: cwd.clone(),
-        strict: StrictMode::Normal,
-        exclude: Vec::new(),
-        rules_filter: Vec::new(),
-        changed_only: false,
+        ..AuditOptions::default()
     });
     steps.push(FixStep {
         name: "static_audit".to_owned(),

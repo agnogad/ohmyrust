@@ -1,4 +1,70 @@
+use std::fs;
+use std::path::Path;
+
+use crate::json::{JsonValue, parse_json};
+
 use super::GateReport;
+
+const DEFAULT_GATE_TIMEOUT_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GateOverrides {
+    pub(crate) fmt_args: Option<Vec<String>>,
+    pub(crate) clippy_args: Option<Vec<String>>,
+    pub(crate) test_args: Option<Vec<String>>,
+    pub(crate) timeout_secs: Option<u64>,
+}
+
+pub(crate) fn load_gate_overrides(cwd: &Path) -> GateOverrides {
+    let Ok(raw) = fs::read_to_string(cwd.join(".ohmyrust").join("project.json")) else {
+        return GateOverrides::default();
+    };
+    let Ok(val) = parse_json(&raw) else {
+        return GateOverrides::default();
+    };
+    let Some(obj) = val.as_object() else {
+        return GateOverrides::default();
+    };
+    let read_str_list = |key: &str| -> Option<Vec<String>> {
+        let items: Vec<String> = obj
+            .get(key)?
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        if items.is_empty() { None } else { Some(items) }
+    };
+    let timeout_secs = obj
+        .get("gate_timeout_secs")
+        .and_then(|v| match v {
+            JsonValue::Integer(n) => u64::try_from(*n).ok(),
+            JsonValue::Number(n) => {
+                if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 {
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "verified finite non-negative integer via is_finite, fract() == 0.0, and >= 1.0"
+                    )]
+                    Some(*n as u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .filter(|secs| *secs >= 1);
+    GateOverrides {
+        fmt_args: read_str_list("fmt_args"),
+        clippy_args: read_str_list("clippy_args"),
+        test_args: read_str_list("test_args"),
+        timeout_secs,
+    }
+}
+
+pub(crate) fn effective_timeout_secs(cli: Option<u64>, overrides: &GateOverrides) -> u64 {
+    cli.or(overrides.timeout_secs)
+        .unwrap_or(DEFAULT_GATE_TIMEOUT_SECS)
+}
 
 impl GateReport {
     pub fn total_duration_ms(&self) -> u64 {

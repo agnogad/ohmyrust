@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::audit::{AuditOptions, AuditReport, RULES, run_audit};
+use crate::audit::{AuditOptions, AuditReport, RULES, run_audit, validate_members};
 use crate::audit_scope::{Scope, classify_path};
 use crate::audit_strip::has_hardcoded_secret;
-use crate::cli::{ArgCursor, StrictMode, case_command_output, required_value};
+use crate::cli::{ArgCursor, case_command_output, push_csv, required_value};
 use crate::fs_util::{atomic_write, resolve_cwd};
 use crate::json::{JsonValue, parse_json};
 use crate::prescribe::recipe;
@@ -44,6 +44,8 @@ pub struct InvestigationOptions {
     pub context: usize,
     pub save: bool,
     pub output: Option<String>,
+    pub members: Vec<String>,
+    pub no_cache: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -355,7 +357,10 @@ pub fn run_investigate(opts: &InvestigationOptions) -> Result<InvestigationRepor
     if opts.output.is_some() && !opts.save {
         return Err("--output requires --save".to_owned());
     }
-    let audit = audit_workspace(&opts.cwd)?;
+    if !opts.members.is_empty() {
+        validate_members(&opts.cwd, &opts.members)?;
+    }
+    let audit = audit_workspace_opts(opts)?;
     let cases = collect_cases(opts, &audit)?;
     let report = InvestigationReport { audit, cases };
     if opts.save {
@@ -374,10 +379,22 @@ pub(crate) fn audit_workspace(cwd: &Path) -> Result<AuditReport, String> {
     fs::File::open(&manifest).map_err(|e| format!("Cannot read {}: {e}", manifest.display()))?;
     Ok(run_audit(&AuditOptions {
         cwd,
-        strict: StrictMode::Normal,
-        exclude: Vec::new(),
-        rules_filter: Vec::new(),
-        changed_only: false,
+        ..AuditOptions::default()
+    }))
+}
+
+fn audit_workspace_opts(opts: &InvestigationOptions) -> Result<AuditReport, String> {
+    let cwd = resolve_cwd(Some(&opts.cwd));
+    let manifest = cwd.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Err(format!("No Cargo.toml in {}", cwd.display()));
+    }
+    fs::File::open(&manifest).map_err(|e| format!("Cannot read {}: {e}", manifest.display()))?;
+    Ok(run_audit(&AuditOptions {
+        cwd: cwd.clone(),
+        members: opts.members.clone(),
+        no_cache: opts.no_cache || (!opts.save && !cwd.join(".ohmyrust").exists()),
+        ..AuditOptions::default()
     }))
 }
 
@@ -417,7 +434,7 @@ pub(crate) fn read_json(path: &Path) -> Result<JsonValue, String> {
 pub fn run_cli(args: &[String]) -> i32 {
     case_command_output(
         args,
-        "Usage: ohmyrust investigate [--cwd DIR] [--rule R] [--finding CASE_ID] [--scope production|all] [--context N] [--save] [--output PATH] [--json]",
+        "Usage: ohmyrust investigate [--cwd DIR] [--member NAME] [--no-cache] [--rule R] [--finding CASE_ID] [--scope production|all] [--context N] [--save] [--output PATH] [--json]",
         |args| {
             let mut opts = InvestigationOptions {
                 cwd: PathBuf::from("."),
@@ -427,11 +444,17 @@ pub fn run_cli(args: &[String]) -> i32 {
                 context: DEFAULT_CONTEXT,
                 save: false,
                 output: None,
+                members: Vec::new(),
+                no_cache: false,
             };
             let mut cur = ArgCursor::new(args);
             while let Some(arg) = cur.next_arg() {
                 if let Some(v) = required_value(&mut cur, arg, "--cwd")? {
                     opts.cwd = v.into();
+                } else if let Some(v) = required_value(&mut cur, arg, "--member")? {
+                    push_csv(&mut opts.members, v);
+                } else if arg == "--no-cache" {
+                    opts.no_cache = true;
                 } else if let Some(v) = required_value(&mut cur, arg, "--rule")? {
                     opts.rule = Some(v.to_owned());
                 } else if let Some(v) = required_value(&mut cur, arg, "--finding")? {

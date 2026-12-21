@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::audit::{AuditOptions, AuditReport, RULES, Severity, run_audit};
+use crate::audit::{AuditOptions, AuditReport, RULES, Severity, run_audit, validate_members};
 use crate::audit_scope::Scope;
 use crate::cli::{ArgCursor, StrictMode, push_csv, required_value};
 use crate::fs_util::{resolve_cwd, sanitize_terminal_text, write_stdout_line};
@@ -280,6 +280,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut min_normalized_score: Option<u32> = None;
     let mut exclude = Vec::new();
     let mut rules_filter = Vec::new();
+    let mut members = Vec::new();
+    let mut no_cache = false;
     let mut changed_only = false;
     let mut summary = false;
 
@@ -288,7 +290,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     while let Some(arg) = cur.next_arg() {
         if arg == "-h" || arg == "--help" {
             println!(
-                "Usage: ohmyrust audit [--cwd <dir>] [--strict] [--changed] [--list-rules] [--format human|json|github|sarif] [--min-score <0-100>] [--min-normalized-score <0-100>] [--exclude <csv>] [--rule <csv>] [--summary]"
+                "Usage: ohmyrust audit [--cwd <dir>] [--strict] [--changed] [--member <name>] [--no-cache] [--list-rules] [--format human|json|github|sarif] [--min-score <0-100>] [--min-normalized-score <0-100>] [--exclude <csv>] [--rule <csv>] [--summary]"
             );
             return 0;
         } else if arg == "--json" {
@@ -297,6 +299,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             strict = StrictMode::Strict;
         } else if arg == "--changed" {
             changed_only = true;
+        } else if arg == "--no-cache" {
+            no_cache = true;
         } else if arg == "--summary" {
             summary = true;
         } else if arg == "--list-rules" {
@@ -393,6 +397,17 @@ pub fn run_cli(args: &[String]) -> i32 {
                     break;
                 }
             }
+            match required_value(&mut cur, arg, "--member") {
+                Ok(Some(val)) => {
+                    push_csv(&mut members, val);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    cli_err = Some(err);
+                    break;
+                }
+            }
             cli_err = Some(format!("Unknown argument '{arg}'"));
             break;
         }
@@ -446,12 +461,30 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 0;
     }
 
+    if !members.is_empty()
+        && let Err(err) = validate_members(&cwd, &members)
+    {
+        if format == AuditFormat::Json {
+            let val = JsonValue::from_pairs(vec![
+                ("status", JsonValue::String("error".to_owned())),
+                ("exit_code", JsonValue::Integer(2)),
+                ("error", JsonValue::String(err)),
+            ]);
+            write_stdout_line(&val.to_pretty_string());
+        } else {
+            eprintln!("Error: {err}");
+        }
+        return 2;
+    }
+
     let mut report = run_audit(&AuditOptions {
         cwd,
         strict,
         exclude,
         rules_filter,
         changed_only,
+        members,
+        no_cache,
     });
 
     if let Some(min) = min_score

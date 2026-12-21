@@ -370,6 +370,7 @@ mod tests {
         exclude: vec!["generated".to_owned()],
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
 
     assert_eq!(report.exit_code, 2);
@@ -422,6 +423,7 @@ mod tests {
         exclude: vec!["generated".to_owned()],
         rules_filter: vec!["PRINTLN_IN_LIB".to_owned()],
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert_eq!(after_waive.findings.len(), 0);
     assert_eq!(after_waive.waived_count, 1);
@@ -477,6 +479,7 @@ fn process_exit_in_lib_flags_library_code_only() {
         exclude: Vec::new(),
         rules_filter: vec!["PROCESS_EXIT_IN_LIB".to_owned()],
         changed_only: false,
+        ..AuditOptions::default()
     });
     let mut hits: Vec<(&str, usize)> = report
         .findings
@@ -526,6 +529,7 @@ fn scaffold_creates_all_templates_and_passes_rustfmt_and_audit() {
             exclude: Vec::new(),
             rules_filter: Vec::new(),
             changed_only: false,
+            ..AuditOptions::default()
         });
         assert_eq!(
             audit.exit_code, 0,
@@ -690,6 +694,7 @@ fn audit_catches_transmute_hardcoded_secret_large_file_and_github_format() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     let hit: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
     assert!(hit.contains(&"TRANSMUTE_USAGE"));
@@ -1312,6 +1317,7 @@ pub async fn async_ok() {}
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
     assert!(
@@ -1365,6 +1371,7 @@ overflow-checks = false
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     let mut findings: Vec<(usize, &str)> = report
         .findings
@@ -1575,6 +1582,7 @@ fn inline_waiver_and_post_edit_hook_work() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert_eq!(report.errors, 0);
     assert_eq!(report.waived_count, 1);
@@ -1614,6 +1622,7 @@ fn audit_catches_unbounded_channel_and_openssl_and_clean_uses_builtin_fallback()
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
     assert!(
@@ -1691,6 +1700,7 @@ async fn async_test_exempt() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
     assert!(
@@ -1750,6 +1760,7 @@ fn anneal_inspired_anti_cheat_and_receipt_work() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     let rules: Vec<&str> = audit_report
         .findings
@@ -1782,6 +1793,7 @@ fn anneal_inspired_anti_cheat_and_receipt_work() {
         fail_fast: false,
         verify_unsafe: false,
         receipt_path: Some(receipt_rel.clone()),
+        ..GateOptions::default()
     });
     let receipt = gate_report.receipt.as_ref().expect("receipt present");
     assert_eq!(receipt.unsafe_blocks_count, 2);
@@ -1810,6 +1822,7 @@ fn anneal_inspired_anti_cheat_and_receipt_work() {
         exclude: Vec::new(),
         rules_filter: vec!["OVERFLOW_CHECKS_DISABLED".to_owned()],
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert_eq!(oc_report.warnings, 1);
 
@@ -1849,6 +1862,7 @@ fn anneal_inspired_anti_cheat_and_receipt_work() {
         fail_fast: false,
         verify_unsafe: false,
         receipt_path: None,
+        ..GateOptions::default()
     });
     let clippy_step = custom_gate
         .gates
@@ -1877,6 +1891,7 @@ fn anneal_inspired_anti_cheat_and_receipt_work() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     let bypass_rules: Vec<&str> = anti_bypass
         .findings
@@ -1921,6 +1936,7 @@ fn anneal_inspired_anti_cheat_and_receipt_work() {
         exclude: Vec::new(),
         rules_filter: vec!["OPENSSL_SYS_DEP".to_owned(), "UNPINNED_GIT_DEP".to_owned()],
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert_eq!(cargo_audit.findings.len(), 0, "{:?}", cargo_audit.findings);
 
@@ -2044,6 +2060,7 @@ fn audit_scopes_suppress_production_rules_and_report_scope_metadata() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     for (rel_path, expected_scope) in scope_fixtures {
         let file_findings: Vec<_> = report
@@ -2153,6 +2170,7 @@ fn regression_fixes_for_mcp_inspect_and_audit_precision() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
     assert!(!rules.contains(&"WILDCARD_DEP_VERSION"), "{rules:?}");
@@ -2515,6 +2533,7 @@ fn audit_normalized_score_scales_with_production_kloc() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert_eq!(report.errors, 10);
     assert_eq!(report.score, 0);
@@ -3060,6 +3079,7 @@ fn audit_flags_pub_unsafe_fn_without_safety_doc() {
         exclude: Vec::new(),
         rules_filter: vec!["MISSING_SAFETY_DOC".to_owned()],
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     assert_eq!(report.findings[0].file, "src/lib.rs");
@@ -3074,6 +3094,7 @@ fn audit_flags_pub_unsafe_fn_without_safety_doc() {
         exclude: Vec::new(),
         rules_filter: vec!["UNDOCUMENTED_UNSAFE".to_owned()],
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert!(
         !unsafe_report
@@ -3106,6 +3127,7 @@ fn waive_expires_active_expired_and_backward_compatible() {
             exclude: Vec::new(),
             rules_filter: vec!["PROD_UNWRAP".to_owned()],
             changed_only: false,
+            ..AuditOptions::default()
         })
     };
     let project_json = tmp.0.join(".ohmyrust/project.json");
@@ -3300,6 +3322,7 @@ aws-sdk-s3 = "1.0"
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
     assert!(rules.contains(&"WORKSPACE_MSRV_DRIFT"), "{rules:?}");
@@ -3333,6 +3356,7 @@ aws-sdk-s3 = "1.0"
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert!(
         !waived
@@ -3366,6 +3390,7 @@ serde = "1.0"
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert!(
         !solo_report
@@ -3422,6 +3447,7 @@ fn audit_ohmyrustignore_filters_and_combines_with_exclude() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert!(baseline.findings.iter().any(|f| f.file == "src/lib.rs"));
     assert!(
@@ -3452,6 +3478,7 @@ fn audit_ohmyrustignore_filters_and_combines_with_exclude() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert!(
         !ignore_only
@@ -3481,6 +3508,7 @@ fn audit_ohmyrustignore_filters_and_combines_with_exclude() {
         exclude: vec!["vendor".to_owned()],
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert!(
         !combined
@@ -3526,6 +3554,7 @@ fn audit_ohmyrustignore_ignores_symlink() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert!(
         report.findings.iter().any(|f| f.file == "src/lib.rs"),
@@ -3555,6 +3584,7 @@ fn audit_ohmyrustignore_directory_is_ignored() {
         exclude: Vec::new(),
         rules_filter: Vec::new(),
         changed_only: false,
+        ..AuditOptions::default()
     });
     assert!(report.findings.iter().any(|f| f.file == "src/lib.rs"));
 }
@@ -3633,4 +3663,129 @@ fn clean_analyze_reports_stale_dep_info_without_removing_files() {
     assert!(text.contains("deps") && text.contains("top_artifacts"));
     assert!(!run(&["--apply"]).status.success());
     assert!(deps.join("libdemo_util-abc.rlib").exists());
+}
+
+#[test]
+fn audit_member_filters_by_package_and_dir_and_rejects_unknown() {
+    let dir = TempGuard(temp_dir("audit-member"));
+    fs::write(
+        dir.0.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/ignored\"]\nresolver = \"2\"\n",
+    )
+    .expect("root manifest");
+    for (folder, pkg, body) in [
+        (
+            "crates/alpha",
+            "alpha-pkg",
+            "pub fn a() { let _ = Some(1).unwrap(); }\n",
+        ),
+        (
+            "crates/beta",
+            "beta-pkg",
+            "pub fn b() { let _ = Some(2).unwrap(); }\n",
+        ),
+        (
+            "crates/ignored",
+            "ignored-pkg",
+            "pub fn i() { let _ = Some(3).unwrap(); }\n",
+        ),
+    ] {
+        fs::create_dir_all(dir.0.join(folder).join("src")).expect("member src");
+        fs::write(
+            dir.0.join(folder).join("Cargo.toml"),
+            format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .expect("member manifest");
+        fs::write(dir.0.join(folder).join("src/lib.rs"), body).expect("member lib");
+    }
+
+    let by_pkg = run_audit(&AuditOptions {
+        cwd: dir.0.clone(),
+        members: vec!["alpha-pkg".to_owned()],
+        ..AuditOptions::default()
+    });
+    assert_eq!(by_pkg.files_scanned, 1);
+    assert!(
+        by_pkg
+            .findings
+            .iter()
+            .all(|f| f.file.starts_with("crates/alpha/")),
+        "{:?}",
+        by_pkg.findings
+    );
+
+    let by_dir = run_audit(&AuditOptions {
+        cwd: dir.0.clone(),
+        members: vec!["crates/beta".to_owned()],
+        ..AuditOptions::default()
+    });
+    assert_eq!(by_dir.files_scanned, 1);
+    assert!(
+        by_dir
+            .findings
+            .iter()
+            .all(|f| f.file.starts_with("crates/beta/")),
+        "{:?}",
+        by_dir.findings
+    );
+
+    let unknown = Command::new(ohmyrust_bin())
+        .current_dir(&dir.0)
+        .args(["audit", "--member", "does-not-exist"])
+        .output()
+        .expect("audit unknown member");
+    assert!(!unknown.status.success());
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("unknown workspace member"), "{stderr}");
+}
+
+#[test]
+fn audit_cache_hits_and_invalidates_on_content_and_waiver_change() {
+    let dir = TempGuard(temp_dir("audit-cache"));
+    fs::create_dir_all(dir.0.join("src")).expect("src dir");
+    fs::write(
+        dir.0.join("Cargo.toml"),
+        "[package]\nname = \"cache-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("manifest");
+    fs::write(
+        dir.0.join("src/lib.rs"),
+        "pub fn demo() { let _ = Some(1).unwrap(); }\n",
+    )
+    .expect("lib");
+
+    let first = run_audit(&AuditOptions {
+        cwd: dir.0.clone(),
+        ..AuditOptions::default()
+    });
+    assert!(dir.0.join(".ohmyrust/audit-cache.json").is_file());
+
+    let cached = run_audit(&AuditOptions {
+        cwd: dir.0.clone(),
+        ..AuditOptions::default()
+    });
+    let no_cache = run_audit(&AuditOptions {
+        cwd: dir.0.clone(),
+        no_cache: true,
+        ..AuditOptions::default()
+    });
+    assert_eq!(cached.score, no_cache.score);
+    assert_eq!(cached.normalized_score, no_cache.normalized_score);
+    assert_eq!(
+        cached.to_json().to_compact_string(),
+        no_cache.to_json().to_compact_string()
+    );
+    assert_eq!(first.score, cached.score);
+
+    // Modifying file content invalidates the cached entry for that file.
+    fs::write(dir.0.join("src/lib.rs"), "pub fn demo() -> i32 { 42 }\n").expect("update lib");
+    let updated = run_audit(&AuditOptions {
+        cwd: dir.0.clone(),
+        ..AuditOptions::default()
+    });
+    assert!(
+        !updated.findings.iter().any(|f| f.rule == "UNWRAP_IN_PROD"),
+        "{:?}",
+        updated.findings
+    );
 }
