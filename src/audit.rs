@@ -257,6 +257,105 @@ fn line_scopes(stripped: &[String], path_scope: Scope) -> Vec<LineScope> {
         .collect()
 }
 
+fn is_trait_impl_header(header: &str) -> bool {
+    let bytes = header.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut angle_depth: i32 = 0;
+    let mut seen_impl = false;
+    while i < len {
+        let b = bytes[i];
+        if b == b'{' || b == b';' {
+            break;
+        }
+        if b == b'<' {
+            angle_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'>' {
+            if angle_depth > 0 {
+                angle_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if angle_depth == 0 && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &header[start..i];
+            if !seen_impl {
+                if word == "impl" {
+                    seen_impl = true;
+                }
+            } else if word == "where" {
+                break;
+            } else if word == "for" {
+                let rest = header[i..].trim_start();
+                if !rest.starts_with('<') {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn trait_impl_lines(stripped: &[String]) -> Vec<bool> {
+    let mut in_trait_impl = vec![false; stripped.len()];
+    let mut pending = false;
+    let mut active = false;
+    let mut depth = 0_i32;
+
+    for (idx, code) in stripped.iter().enumerate() {
+        let trimmed = code.trim();
+        if !active && !pending && contains_word(trimmed, "impl") {
+            let span = if code.contains('{') || code.contains(';') {
+                code.clone()
+            } else {
+                collect_multiline_span(stripped, idx, &['{', ';'], 12)
+            };
+            if is_trait_impl_header(&span) {
+                pending = true;
+            }
+        }
+
+        if active {
+            in_trait_impl[idx] = true;
+        }
+
+        if pending || active {
+            let mut saw_brace = false;
+            for ch in code.chars() {
+                if ch == '{' {
+                    depth += 1;
+                    active = true;
+                    pending = false;
+                    saw_brace = true;
+                } else if ch == '}' {
+                    depth -= 1;
+                }
+            }
+            if active && saw_brace {
+                in_trait_impl[idx] = true;
+            }
+            if pending && !saw_brace && trimmed.ends_with(';') {
+                pending = false;
+            }
+            if active && depth <= 0 {
+                active = false;
+                depth = 0;
+            }
+        }
+    }
+
+    in_trait_impl
+}
+
 fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
     let mut comment_boundaries = Vec::new();
     let stripped = strip_with_comment_boundaries(lines, |line, column| {
@@ -269,6 +368,7 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
     let mut blocking_candidates: Vec<(usize, Scope)> = Vec::new();
 
     let scopes = line_scopes(&stripped, path_scope);
+    let in_trait_impl = trait_impl_lines(&stripped);
     let async_functions = AsyncFunctions::scan(&stripped, &comment_boundaries, |line| {
         scopes[line].code.is_production_code()
     });
@@ -458,7 +558,7 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
         };
         let fn_code = fn_span.as_deref().unwrap_or(code);
 
-        if finding_scope.is_production_code() && has_raw_bool_param(fn_code) {
+        if finding_scope.is_production_code() && !in_trait_impl[idx] && has_raw_bool_param(fn_code) {
             findings.push(Finding {
                 rule: "RAW_BOOL_PARAM".to_owned(),
                 severity: Severity::Warn,
