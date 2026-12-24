@@ -156,6 +156,42 @@ fn resolve_dependency<'a>(
     })
 }
 
+/// Directories that Cargo uses for the project in `cwd`.
+#[derive(Debug)]
+pub(crate) struct CargoPaths {
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) target_directory: PathBuf,
+}
+
+pub(crate) fn cargo_paths(cwd: &Path) -> CargoPaths {
+    // Cargo resolves workspace roots, environment overrides and .cargo/config.toml.
+    // Metadata is offline and does not build the project. Keep inspection useful
+    // for saved reports when Cargo or a valid manifest is unavailable.
+    let options = [
+        "metadata",
+        "--format-version",
+        "1",
+        "--no-deps",
+        "--offline",
+    ];
+    run_command_with_timeout("cargo", &options, Some(cwd), Duration::from_secs(5))
+        .ok()
+        .filter(|result| result.exit_code == 0)
+        .and_then(|result| parse_json(&result.stdout).ok())
+        .and_then(|metadata| {
+            let fields = metadata.as_object()?;
+            let path = |key| fields.get(key)?.as_str().map(PathBuf::from);
+            Some(CargoPaths {
+                workspace_root: path("workspace_root")?,
+                target_directory: path("target_directory")?,
+            })
+        })
+        .unwrap_or_else(|| CargoPaths {
+            workspace_root: cwd.to_path_buf(),
+            target_directory: cwd.join("target"),
+        })
+}
+
 /// Parses `Cargo.lock` into the active versions for each crate, without spawning subprocesses.
 pub(crate) fn locked_versions(cwd: &Path) -> BTreeMap<String, Vec<String>> {
     let Ok(content) = fs::read_to_string(cwd.join("Cargo.lock")) else {

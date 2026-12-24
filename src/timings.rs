@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cli::{ArgCursor, OutputMode, StrictMode, cli_error, required_value};
-use crate::deps::find_duplicate_crates;
+use crate::deps::{cargo_paths, find_duplicate_crates};
 use crate::fs_util::{resolve_cwd, run_command_with_timeout};
 use crate::json::{JsonValue, parse_json};
 
@@ -58,30 +58,7 @@ pub struct TimingsReport {
 }
 
 fn cargo_timing_dir(cwd: &Path) -> PathBuf {
-    // Cargo resolves workspace roots, environment overrides and .cargo/config.toml.
-    // Metadata is offline and does not build the project. Keep inspection useful
-    // for saved reports when Cargo or a valid manifest is unavailable.
-    let options = [
-        "metadata",
-        "--format-version",
-        "1",
-        "--no-deps",
-        "--offline",
-    ];
-    let target_dir = run_command_with_timeout("cargo", &options, Some(cwd), Duration::from_secs(5))
-        .ok()
-        .filter(|result| result.exit_code == 0)
-        .and_then(|result| parse_json(&result.stdout).ok())
-        .and_then(|metadata| {
-            metadata
-                .as_object()?
-                .get("target_directory")?
-                .as_str()
-                .map(PathBuf::from)
-        });
-    target_dir
-        .unwrap_or_else(|| cwd.join("target"))
-        .join("cargo-timings")
+    cargo_paths(cwd).target_directory.join("cargo-timings")
 }
 
 fn find_latest_timing_html(dir: &Path) -> Option<PathBuf> {

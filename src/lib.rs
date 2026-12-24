@@ -56,7 +56,7 @@ pub fn help_text() -> &'static str {
        timings --record | --trend [--limit <N>] [--json]          Record and compare build timings\n  \
        port [--cwd <dir>] [--json]                           Analyze non-Rust repo and recommend porting strategy\n  \
        clean [--cwd <dir>] [--apply] [--min-mb N]            Measure and compact ./target via cargo-gc/steward/fallback\n  \
-       clean --analyze [--cwd <dir>] [--top <N>] [--json]   Explain ./target disk usage without deleting files\n  \
+       clean --analyze [--cwd <dir>] [--top <N>] [--json]   Explain Cargo target disk usage without deleting files\n  \
        gate [--cwd <dir>] [--strict] [--fail-fast] [--skip s1,s2] [--verify-unsafe] [--receipt] Run verification gate + receipt\n  \
        inspect [<receipt.json> | --diff <base.json> <head.json>] [--format human|json|markdown] [--json] Inspect or diff verification receipts\n  \
        mcp [install [--project [dir]] [--target <name>] [--all]]  Run stdio MCP server or install MCP configs\n\n\
