@@ -116,6 +116,10 @@ pub(crate) fn tools_list() -> JsonValue {
                         "min_normalized_score",
                         prop_num("Fail with exit code 2 if normalized_score is below 0-100"),
                     ),
+                    (
+                        "summary",
+                        prop_bool("Include per-rule finding summary counts in JSON output"),
+                    ),
                 ],
                 Vec::new(),
             ),
