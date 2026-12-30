@@ -17,6 +17,7 @@ pub mod fix;
 pub mod fs_util;
 pub mod gate;
 pub mod improve;
+mod improve_recipes;
 pub mod init;
 pub mod inspect;
 pub mod install;

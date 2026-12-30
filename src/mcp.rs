@@ -208,6 +208,9 @@ fn execute_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> Result<JsonVa
                 case,
                 mode,
                 gate: arg_bool(args, "gate") == Some(true),
+                diff: arg_bool(args, "diff") == Some(true),
+                verify_compile: arg_bool(args, "verify_compile") == Some(true),
+                reason: arg_str(args, "reason"),
             })?
             .0
         }
