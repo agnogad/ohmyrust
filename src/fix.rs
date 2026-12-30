@@ -506,6 +506,8 @@ pub fn run_fix_with_options(opts: &FixOptions) -> FixReport {
         linker: None,
         ci: None,
         hooks: HooksMode::None,
+        bacon: false,
+        workspace_hack: false,
     });
     let changed_count = init_report
         .actions

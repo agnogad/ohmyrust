@@ -291,7 +291,10 @@ fn find_workspace_manifest(start: &Path) -> Option<PathBuf> {
     None
 }
 
-fn register_workspace_member(manifest: &str, rel_member: &str) -> Result<Option<String>, String> {
+pub(crate) fn register_workspace_member(
+    manifest: &str,
+    rel_member: &str,
+) -> Result<Option<String>, String> {
     let quoted = format!("\"{rel_member}\"");
     let lines: Vec<&str> = manifest.lines().collect();
     let Some(ws_idx) = lines.iter().position(|l| l.trim() == "[workspace]") else {
@@ -592,6 +595,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut ci: Option<String> = None;
     let mut hooks = HooksMode::None;
     let mut member = false;
+    let mut bacon = false;
+    let mut workspace_hack = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut idx = 0;
@@ -603,6 +608,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             apply = ApplyMode::DryRun;
         } else if arg == "--member" {
             member = true;
+        } else if arg == "--bacon" {
+            bacon = true;
+        } else if arg == "--workspace-hack" {
+            workspace_hack = true;
         } else if arg == "--hooks" {
             hooks = HooksMode::InstallPreCommit;
         } else if arg == "--linker" && idx + 1 < args.len() {
@@ -649,7 +658,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 2;
     }
 
-    let report = scaffold_project(&ScaffoldOptions {
+    let mut report = scaffold_project(&ScaffoldOptions {
         kind,
         name,
         dir,
@@ -659,7 +668,11 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     if report.exit_code == 0
         && apply == ApplyMode::Apply
-        && (linker.is_some() || ci.is_some() || hooks == HooksMode::InstallPreCommit)
+        && (linker.is_some()
+            || ci.is_some()
+            || hooks == HooksMode::InstallPreCommit
+            || bacon
+            || workspace_hack)
         && let Some(proj_path) = &report.path
     {
         let init_rep = plan_init(&InitOptions {
@@ -669,6 +682,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             linker,
             ci,
             hooks,
+            bacon,
+            workspace_hack,
         });
         if init_rep.exit_code != 0 {
             if mode == OutputMode::Json {
@@ -677,6 +692,16 @@ pub fn run_cli(args: &[String]) -> i32 {
                 eprintln!("Error: {err}");
             }
             return init_rep.exit_code;
+        }
+        for action in &init_rep.actions {
+            if action.action_type == "create"
+                && let Ok(rel) = action.path.strip_prefix(proj_path)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !report.files.contains(&rel_str) {
+                    report.files.push(rel_str);
+                }
+            }
         }
     }
 

@@ -103,6 +103,8 @@ fn execute_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> Result<JsonVa
                 linker: arg_str(args, "linker"),
                 ci: arg_str(args, "ci"),
                 hooks,
+                bacon: arg_bool(args, "bacon").unwrap_or(false),
+                workspace_hack: arg_bool(args, "workspace_hack").unwrap_or(false),
             })
             .to_json()
         }
