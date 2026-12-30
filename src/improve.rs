@@ -8,8 +8,8 @@ use crate::fix::pin_git_line_at_revision;
 use crate::fs_util::{atomic_write, resolve_cwd};
 use crate::gate::{GateOptions, run_gate_with_defaults};
 use crate::investigate::{
-    CASES_PATH, Case, InvestigationOptions, SCHEMA, ScopeFilter, audit_summary, audit_workspace,
-    get, owned_path, read_json, run_investigate, save_json, text, workspace_lock,
+    CASES_PATH, CASES_SCHEMA, Case, InvestigationOptions, SCHEMA, ScopeFilter, audit_summary,
+    audit_workspace, get, owned_path, read_json, run_investigate, save_json, text, workspace_lock,
 };
 use crate::json::JsonValue;
 use crate::prescribe::{ApplyMode, Prescription, deterministic_prescription};
@@ -57,17 +57,22 @@ fn as_count(value: &JsonValue) -> Option<usize> {
 
 fn load_saved_case(cwd: &Path, id: &str) -> Result<SavedCase, String> {
     let missing = || {
-        format!("No saved snapshot for {id}; run investigate --finding {id} --save before editing")
+        format!(
+            "No saved snapshot for {id}; run investigate --finding {id} --scope all --save before editing"
+        )
     };
     let path = owned_path(cwd, CASES_PATH)?;
     if !path.exists() {
         return Err(missing());
     }
     let store = read_json(&path)?;
-    if get(&store, "schema_version") != Some(&SCHEMA) {
-        return Err("Unsupported cases.json schema; rerun investigate --save".to_owned());
+    if get(&store, "schema_version") != Some(&CASES_SCHEMA) {
+        return Err(
+            "Unsupported cases.json schema; rerun investigate --scope all --save before editing"
+                .to_owned(),
+        );
     }
-    let invalid = || format!("Invalid saved case {id}; rerun investigate --save");
+    let invalid = || format!("Invalid saved case {id}; rerun investigate --scope all --save");
     let cases = get(&store, "cases")
         .and_then(JsonValue::as_array)
         .ok_or_else(invalid)?;
@@ -407,7 +412,7 @@ fn plan(cwd: &Path, opts: &ImproveOptions) -> Result<(JsonValue, String, i32), S
 fn apply(cwd: &Path, id: &str, saved: &SavedCase) -> Result<(Prescription, AuditReport), String> {
     let stale = || {
         format!(
-            "Stale case {id}: source or lockfile changed; rerun investigate --save and review the plan"
+            "Stale case {id}: source or lockfile changed; rerun investigate --scope all --save and review the plan"
         )
     };
     let current = read_target(cwd, &saved.file)?.ok_or_else(stale)?;
