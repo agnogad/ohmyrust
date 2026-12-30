@@ -113,6 +113,11 @@ pub(crate) fn tools_list() -> JsonValue {
                     ),
                     ("rule", prop_str_array("Filter to specific rule IDs")),
                     (
+                        "member",
+                        prop_str_array("Filter to workspace member names or relative directories"),
+                    ),
+                    ("no_cache", prop_bool("Bypass .ohmyrust/audit-cache.json")),
+                    (
                         "min_normalized_score",
                         prop_num("Fail with exit code 2 if normalized_score is below 0-100"),
                     ),

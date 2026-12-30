@@ -328,6 +328,8 @@ pub fn run_prescribe(opts: &PrescriptionOptions) -> Result<(JsonValue, String), 
         context: DEFAULT_CONTEXT,
         save: false,
         output: None,
+        members: Vec::new(),
+        no_cache: false,
     })?;
     let diagnoses = opts
         .diagnoses
