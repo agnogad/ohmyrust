@@ -100,6 +100,9 @@ pub struct ProjectInspection {
     pub project_memory: Option<JsonValue>,
     pub rustc_wrappers: Vec<WrapperSource>,
     pub rustc_wrapper_conflict: bool,
+    pub linker_configured: Option<String>,
+    pub linker_effective: bool,
+    pub wrapper_healthy: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +112,7 @@ pub struct DoctorReport {
     pub core: Vec<(&'static str, ToolStatus)>,
     pub tooling: Vec<(&'static str, Vec<(&'static str, ToolStatus)>)>,
     pub project: ProjectInspection,
+    pub cranelift_ready: bool,
     pub blocking: Vec<String>,
     pub degraded: Vec<String>,
     pub recommendations: Vec<String>,
@@ -116,41 +120,6 @@ pub struct DoctorReport {
 
 fn read_text_safe(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
-}
-
-fn extract_rustc_wrappers(toml_text: Option<&str>) -> Vec<String> {
-    let Some(text) = toml_text else {
-        return Vec::new();
-    };
-    let mut wrappers = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("rustc-wrapper") {
-            let rest = rest.trim_start();
-            if let Some(after_eq) = rest.strip_prefix('=') {
-                let val = after_eq.trim();
-                if let Some(quoted) = strip_quotes(val)
-                    && !quoted.is_empty()
-                {
-                    wrappers.push(quoted.to_owned());
-                }
-            }
-        }
-    }
-    wrappers
-}
-
-fn strip_quotes(s: &str) -> Option<&str> {
-    if let Some(rest) = s.strip_prefix('"') {
-        rest.split('"').next()
-    } else if let Some(rest) = s.strip_prefix('\'') {
-        rest.split('\'').next()
-    } else {
-        None
-    }
 }
 
 fn extract_edition(cargo_toml: &str) -> Option<String> {
@@ -162,7 +131,7 @@ fn extract_edition(cargo_toml: &str) -> Option<String> {
         if let Some(rest) = trimmed.strip_prefix("edition") {
             let rest = rest.trim_start();
             if let Some(after_eq) = rest.strip_prefix('=')
-                && let Some(val) = strip_quotes(after_eq.trim())
+                && let Some(val) = probes::strip_quotes(after_eq.trim())
             {
                 return Some(val.to_owned());
             }
@@ -233,18 +202,20 @@ pub fn inspect_project(cwd: &Path) -> ProjectInspection {
             value: env_wrapper,
         });
     }
-    for w in extract_rustc_wrappers(project_cargo_config.as_deref()) {
+    for w in probes::extract_rustc_wrappers(project_cargo_config.as_deref()) {
         wrapper_sources.push(WrapperSource {
             source: "project:.cargo/config.toml".to_owned(),
             value: w,
         });
     }
-    for w in extract_rustc_wrappers(home_cargo_config.as_deref()) {
+    for w in probes::extract_rustc_wrappers(home_cargo_config.as_deref()) {
         wrapper_sources.push(WrapperSource {
             source: "home:~/.cargo/config.toml".to_owned(),
             value: w,
         });
     }
+    let linker_configured = probes::extract_configured_linker(project_cargo_config.as_deref())
+        .or_else(|| probes::extract_configured_linker(home_cargo_config.as_deref()));
 
     let unique_wrappers: BTreeSet<String> = wrapper_sources
         .iter()
@@ -299,6 +270,9 @@ pub fn inspect_project(cwd: &Path) -> ProjectInspection {
         project_memory,
         rustc_wrappers: wrapper_sources,
         rustc_wrapper_conflict: wrapper_conflict,
+        linker_configured,
+        linker_effective: false,
+        wrapper_healthy: None,
     }
 }
 
@@ -457,7 +431,7 @@ pub fn run_doctor(cwd_opt: Option<&Path>) -> DoctorReport {
         ("porting", porting),
     ];
 
-    let project = inspect_project(&cwd);
+    let mut project = inspect_project(&cwd);
     let mut blocking = Vec::new();
     let mut degraded = Vec::new();
 
@@ -549,6 +523,9 @@ pub fn run_doctor(cwd_opt: Option<&Path>) -> DoctorReport {
         }
     }
 
+    let cranelift_ready =
+        probes::evaluate_runtime_probes(&mut project, &tooling, &mut recommendations);
+
     let has_blocking = !blocking.is_empty();
     DoctorReport {
         status: if has_blocking { "issues" } else { "ok" }.to_owned(),
@@ -556,6 +533,7 @@ pub fn run_doctor(cwd_opt: Option<&Path>) -> DoctorReport {
         core,
         tooling,
         project,
+        cranelift_ready,
         blocking,
         degraded,
         recommendations,
@@ -649,14 +627,32 @@ impl DoctorReport {
                 "rustc_wrapper_conflict",
                 JsonValue::Bool(self.project.rustc_wrapper_conflict),
             ),
+            (
+                "linker_configured",
+                self.project
+                    .linker_configured
+                    .as_deref()
+                    .map_or(JsonValue::Null, |s| JsonValue::String(s.to_owned())),
+            ),
+            (
+                "linker_effective",
+                JsonValue::Bool(self.project.linker_effective),
+            ),
+            (
+                "wrapper_healthy",
+                self.project
+                    .wrapper_healthy
+                    .map_or(JsonValue::Null, JsonValue::Bool),
+            ),
         ]);
 
         JsonValue::from_pairs(vec![
-            ("status", JsonValue::String(self.status.clone())),
+            ("status", JsonValue::String(self.status.to_owned())),
             ("exit_code", JsonValue::Integer(i64::from(self.exit_code))),
             ("core", JsonValue::from_pairs(core_pairs)),
             ("tooling", JsonValue::from_pairs(tooling_pairs)),
             ("project", project_json),
+            ("cranelift_ready", JsonValue::Bool(self.cranelift_ready)),
             (
                 "blocking",
                 JsonValue::Array(
@@ -701,6 +697,7 @@ impl DoctorReport {
             self.project.cwd.display(),
             self.project.is_rust_project
         ));
+        lines.push(probes::format_probe_summary(self));
         lines.push(String::new());
         lines.push("Core toolchain:".to_owned());
         for (name, info) in &self.core {
@@ -774,6 +771,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 }
 
 mod hints;
+mod probes;
 
 #[cfg(test)]
 mod version_tests;
@@ -788,7 +786,7 @@ mod tests {
         assert_eq!(extract_edition(toml).as_deref(), Some("2024"));
         assert!(has_tokio_full(toml));
         assert_eq!(
-            extract_rustc_wrappers(Some("[build]\nrustc-wrapper = \"kache\"\n")),
+            probes::extract_rustc_wrappers(Some("[build]\nrustc-wrapper = \"kache\"\n")),
             vec!["kache"]
         );
     }
