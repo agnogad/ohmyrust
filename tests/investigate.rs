@@ -162,6 +162,155 @@ fn non_production_cases_are_filtered_or_triaged() {
     assert_eq!(field(prescription, "priority"), &JsonValue::Integer(0));
 }
 
+fn in_file_test_project() -> Project {
+    let project = Project::new();
+    project.write(
+        "src/lib.rs",
+        "#[allow(dead_code)]\nfn outer() {}\n\n#[cfg(test)]\nmod tests {\n    #[allow(dead_code)]\n    fn helper() {}\n}\n",
+    );
+    project
+}
+
+#[test]
+fn in_file_test_findings_keep_their_audit_scope() {
+    let project = in_file_test_project();
+    let line = |case: &JsonValue| {
+        let location = one(field(case, "finding"), "locations");
+        field(location, "start_line").clone()
+    };
+
+    let production = from_rule(&project, "ALLOW_WITHOUT_REASON", &[]);
+    assert_eq!(string(field(&production, "finding"), "scope"), "production");
+    assert_eq!(line(&production), JsonValue::Integer(1));
+    // This is the v0.5.0 production ID. It must not change when the test finding gets its own case.
+    assert_eq!(string(&production, "case_id"), "4927fa5ffcab0dc2");
+
+    let (code, prescribed) = project.call("prescribe", &["--scope", "test"]);
+    assert_eq!(code, 0, "{prescribed:?}");
+    let test = one(&prescribed, "cases");
+    assert_eq!(string(field(test, "finding"), "scope"), "test");
+    assert_eq!(line(test), JsonValue::Integer(6));
+    assert_ne!(string(test, "case_id"), string(&production, "case_id"));
+    assert_eq!(
+        string(one(test, "prescriptions"), "apply_mode"),
+        "triage_only"
+    );
+
+    let (code, prescribed) = project.call("prescribe", &["--scope", "production"]);
+    assert_eq!(code, 0, "{prescribed:?}");
+    assert_eq!(line(one(&prescribed, "cases")), JsonValue::Integer(1));
+}
+
+#[test]
+fn verify_clears_a_production_case_while_an_identical_test_line_remains() {
+    let project = in_file_test_project();
+    let case = from_rule(&project, "ALLOW_WITHOUT_REASON", &["--save"]);
+    let source = fs::read_to_string(project.0.join("src/lib.rs")).unwrap();
+    project.write(
+        "src/lib.rs",
+        source.strip_prefix("#[allow(dead_code)]\n").unwrap(),
+    );
+    let (code, verified) =
+        project.call("improve", &["--case", string(&case, "case_id"), "--verify"]);
+    assert_eq!(code, 0, "{verified:?}");
+    let result = field(&verified, "verification");
+    assert_eq!(field(result, "after_rule_count"), &JsonValue::Integer(1));
+    assert_eq!(field(result, "case_gone"), &JsonValue::Bool(true));
+}
+
+#[test]
+fn missing_snapshot_hint_works_for_in_file_test_cases() {
+    let project = in_file_test_project();
+    let (_, prescribed) = project.call("prescribe", &["--scope", "test"]);
+    let id = string(one(&prescribed, "cases"), "case_id");
+    let (code, missing) = project.call("improve", &["--case", id, "--verify"]);
+    assert_eq!(code, 2);
+    let hint = format!("investigate --finding {id} --scope all --save");
+    assert!(string(&missing, "error").contains(&hint), "{missing:?}");
+    let (code, saved) = project.call(
+        "investigate",
+        &["--finding", id, "--scope", "all", "--save"],
+    );
+    assert_eq!(code, 0, "{saved:?}");
+    assert_eq!(string(one(&saved, "cases"), "case_id"), id);
+}
+
+#[test]
+fn stale_and_invalid_snapshot_hints_include_test_cases() {
+    let project = in_file_test_project();
+    let (_, prescribed) = project.call("prescribe", &["--scope", "test"]);
+    let id = string(one(&prescribed, "cases"), "case_id");
+    project.call("investigate", &["--scope", "all", "--save"]);
+    let source = fs::read_to_string(project.0.join("src/lib.rs")).unwrap();
+    project.write("src/lib.rs", &format!("{source}// shift\n"));
+    let (_, stale) = project.call("improve", &["--case", id, "--apply"]);
+    let saved = fs::read_to_string(project.0.join(".ohmyrust/cases.json")).unwrap();
+    project.write(
+        ".ohmyrust/cases.json",
+        &saved.replace("source_hash", "unknown"),
+    );
+    let (_, invalid) = project.call("improve", &["--case", id, "--verify"]);
+    for (error, kind) in [(stale, "Stale case"), (invalid, "Invalid saved case")] {
+        let message = string(&error, "error");
+        assert!(message.contains(kind), "{message}");
+        assert!(
+            message.contains("investigate --scope all --save"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn verify_rejects_snapshots_with_older_case_ids() {
+    let project = Project::new();
+    let test_module = "#[cfg(test)]\nmod tests {\n    #[allow(dead_code)]\n    fn a() {}\n    #[allow(dead_code)]\n    fn b() {}\n}\n";
+    project.write("src/lib.rs", test_module);
+    let case = from_rule(
+        &project,
+        "ALLOW_WITHOUT_REASON",
+        &["--scope", "all", "--save"],
+    );
+    // Simulate a v0.5.0 snapshot: report schema 1 and a case ID without the scope.
+    let old_id = "4927fa5ffcab0dc2";
+    let saved = fs::read_to_string(project.0.join(".ohmyrust/cases.json")).unwrap();
+    let old = saved
+        .replace(string(&case, "case_id"), old_id)
+        .replace("\"schema_version\": 2", "\"schema_version\": 1");
+    assert_ne!(old, saved);
+    project.write(".ohmyrust/cases.json", &old);
+    // One of the two findings stays, so verification must not report success.
+    project.write(
+        "src/lib.rs",
+        &test_module.replacen("    #[allow(dead_code)]\n", "", 1),
+    );
+    let (code, error) = project.call("improve", &["--case", old_id, "--verify"]);
+    assert_eq!(code, 2, "{error:?}");
+    assert!(string(&error, "error").contains("Unsupported cases.json schema"));
+}
+
+#[test]
+fn mcp_and_cli_report_the_same_in_file_scopes() {
+    let project = in_file_test_project();
+    let cwd = JsonValue::String(project.0.to_string_lossy().into_owned()).to_compact_string();
+    for (command, scope, expected) in [
+        ("investigate", "production", 1),
+        ("investigate", "all", 2),
+        ("prescribe", "production", 1),
+        ("prescribe", "test", 1),
+    ] {
+        let raw = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"ohmyrust_{command}","arguments":{{"cwd":{cwd},"scope":"{scope}"}}}}}}"#
+        );
+        let response = parse_json(&ohmyrust::mcp::handle_mcp_request(&raw).unwrap()).unwrap();
+        let body = string(one(field(&response, "result"), "content"), "text");
+        let mcp = parse_json(body).unwrap();
+        let (code, cli) = project.call(command, &["--scope", scope]);
+        assert_eq!(code, 0, "{cli:?}");
+        assert_eq!(field(&mcp, "cases"), field(&cli, "cases"));
+        assert_eq!(field(&cli, "cases").as_array().unwrap().len(), expected);
+    }
+}
+
 #[test]
 fn agent_fields_cannot_replace_facts_or_request_execution() {
     let project = Project::new();
@@ -364,7 +513,7 @@ fn investigate_save_supports_custom_output_and_rejects_traversal() {
 
     let (code, report) = project.call("investigate", &["--save", "--output", "custom/cases.json"]);
     assert_eq!(code, 0);
-    assert_eq!(field(&report, "schema_version"), &JsonValue::Integer(1));
+    assert_eq!(field(&report, "schema_version"), &JsonValue::Integer(2));
     assert!(project.0.join("custom/cases.json").is_file());
 }
 
