@@ -3,7 +3,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::VERSION;
-use crate::audit::{AuditOptions, run_audit};
+use crate::audit::{AuditOptions, run_audit, validate_members};
 use crate::clean::{CleanOptions, run_clean_with_options};
 use crate::cli::{ApplyMode, OverwriteMode, StrictMode};
 use crate::deps::{DepsOptions, analyze_deps_with_options};
@@ -126,12 +126,18 @@ fn execute_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> Result<JsonVa
                 }
                 None => None,
             };
+            let members = arg_str_list(args, "member");
+            if !members.is_empty() {
+                validate_members(&cwd, &members)?;
+            }
             let mut report = run_audit(&AuditOptions {
                 cwd,
                 strict,
                 exclude: arg_str_list(args, "exclude"),
                 rules_filter: arg_str_list(args, "rule"),
                 changed_only: arg_bool(args, "changed").unwrap_or(false),
+                members,
+                no_cache: arg_bool(args, "no_cache").unwrap_or(false),
             });
             if let Some(min_norm) = min_normalized_score
                 && report.normalized_score < min_norm
@@ -166,6 +172,8 @@ fn execute_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> Result<JsonVa
                 context,
                 save: arg_bool(args, "save") == Some(true),
                 output: arg_str(args, "output"),
+                members: arg_str_list(args, "member"),
+                no_cache: arg_bool(args, "no_cache").unwrap_or(false),
             })?
             .to_json()
         }
@@ -301,6 +309,8 @@ fn execute_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> Result<JsonVa
                 receipt_path,
                 coverage: arg_bool(args, "coverage").unwrap_or(false) || min_coverage.is_some(),
                 min_coverage,
+                members: arg_str_list(args, "member"),
+                no_cache: arg_bool(args, "no_cache").unwrap_or(false),
             })
             .to_json()
         }

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::audit::{AuditOptions, Severity, run_audit};
+use crate::audit::{AuditOptions, Severity, run_audit, validate_members};
 use crate::cli::{ArgCursor, OutputMode, StrictMode, push_csv, required_value};
 use crate::fs_util::{
     probe_command, resolve_cwd, run_command_with_timeout, sanitize_terminal_text, tail_chars,
@@ -62,6 +62,8 @@ pub struct GateOptions {
     pub receipt_path: Option<PathBuf>,
     pub coverage: bool,
     pub min_coverage: Option<f64>,
+    pub members: Vec<String>,
+    pub no_cache: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -170,13 +172,20 @@ pub(crate) fn run_gate_with_defaults(opts: &GateOptions) -> GateReport {
 
 fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -> GateReport {
     let cargo_toml_path = cwd.join("Cargo.toml");
-    if !cargo_toml_path.exists() {
+    let preflight_err = if !cargo_toml_path.exists() {
+        Some(format!("No Cargo.toml in {}", cwd.display()))
+    } else if !opts.members.is_empty() {
+        validate_members(&cwd, &opts.members).err()
+    } else {
+        None
+    };
+    if let Some(err) = preflight_err {
         return GateReport {
             status: GateStatus::Fail,
             exit_code: 2,
             score: None,
             coverage_pct: None,
-            error: Some(format!("No Cargo.toml in {}", cwd.display())),
+            error: Some(err),
             cwd,
             gates: Vec::new(),
             receipt: None,
@@ -199,6 +208,8 @@ fn run_gate_inner(opts: &GateOptions, overrides: &GateOverrides, cwd: PathBuf) -
             exclude: Vec::new(),
             rules_filter: Vec::new(),
             changed_only: false,
+            members: opts.members.clone(),
+            no_cache: opts.no_cache,
         }))
     };
     let audit_score = audit_report.as_ref().map(|r| r.score);
@@ -581,19 +592,23 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut receipt_path: Option<PathBuf> = None;
     let mut coverage = false;
     let mut min_coverage: Option<f64> = None;
+    let mut members = Vec::new();
+    let mut no_cache = false;
 
     let mut cur = ArgCursor::new(args);
     let mut cli_err: Option<String> = None;
     while let Some(arg) = cur.next_arg() {
         if arg == "-h" || arg == "--help" {
             println!(
-                "Usage: ohmyrust gate [--cwd <dir>] [--strict] [--timeout <secs>] [--skip <steps>] [--fail-fast] [--verify-unsafe] [--coverage] [--min-coverage <0-100>] [--receipt [path]] [--json]"
+                "Usage: ohmyrust gate [--cwd <dir>] [--strict] [--member <name>] [--no-cache] [--timeout <secs>] [--skip <steps>] [--fail-fast] [--verify-unsafe] [--coverage] [--min-coverage <0-100>] [--receipt [path]] [--json]"
             );
             return 0;
         } else if arg == "--json" {
             mode = OutputMode::Json;
         } else if arg == "--strict" {
             strict = StrictMode::Strict;
+        } else if arg == "--no-cache" {
+            no_cache = true;
         } else if arg == "--fail-fast" {
             fail_fast = true;
         } else if arg == "--verify-unsafe" {
@@ -673,6 +688,17 @@ pub fn run_cli(args: &[String]) -> i32 {
                     break;
                 }
             }
+            match required_value(&mut cur, arg, "--member") {
+                Ok(Some(val)) => {
+                    push_csv(&mut members, val);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    cli_err = Some(err);
+                    break;
+                }
+            }
             cli_err = Some(format!("Unknown argument '{arg}'"));
             break;
         }
@@ -723,6 +749,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         receipt_path,
         coverage,
         min_coverage,
+        members,
+        no_cache,
     });
 
     match mode {
