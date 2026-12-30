@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::cli::{ArgCursor, required_value};
-use crate::deps::locked_versions;
+use crate::deps::{CargoPaths, cargo_paths, locked_versions};
 use crate::fs_util::resolve_cwd;
 use crate::json::JsonValue;
 
@@ -162,9 +162,10 @@ fn dependency_versions(
     packages
 }
 
-fn stale_crates(target: &Path, artifacts: &[Artifact], cwd: &Path) -> Vec<StaleCrate> {
-    let locked = locked_versions(cwd);
-    dependency_versions(artifacts, target)
+fn stale_crates(paths: &CargoPaths, artifacts: &[Artifact]) -> Vec<StaleCrate> {
+    // Workspace members share the Cargo.lock in the workspace root.
+    let locked = locked_versions(&paths.workspace_root);
+    dependency_versions(artifacts, &paths.target_directory)
         .into_iter()
         .flat_map(|(name, versions)| {
             let active = locked.get(&name).cloned().unwrap_or_default();
@@ -186,9 +187,10 @@ fn as_i64(value: u64) -> JsonValue {
 }
 
 fn analyze(cwd: &Path, top: usize) -> Result<(JsonValue, String), String> {
-    let target = cwd.join("target");
-    let target_exists = super::is_real_dir(&target);
-    let artifacts = walk_target(&target)?;
+    let paths = cargo_paths(cwd);
+    let target = &paths.target_directory;
+    let target_exists = super::is_real_dir(target);
+    let artifacts = walk_target(target)?;
     let all_artifacts = artifacts.clone();
     let mut totals = BTreeMap::from([
         ("deps", 0_u64),
@@ -226,7 +228,7 @@ fn analyze(cwd: &Path, top: usize) -> Result<(JsonValue, String), String> {
             })
             .collect(),
     );
-    let stale = stale_crates(&target, &all_artifacts, cwd);
+    let stale = stale_crates(&paths, &all_artifacts);
     let stale_json = JsonValue::Array(
         stale
             .iter()
@@ -260,7 +262,7 @@ fn analyze(cwd: &Path, top: usize) -> Result<(JsonValue, String), String> {
         ("top_artifacts", top_json),
         ("stale_crates", stale_json),
     ]);
-    let mut text = format!("target/ disk usage: {} bytes\n", total_bytes);
+    let mut text = format!("{} disk usage: {total_bytes} bytes\n", target.display());
     for (name, bytes) in totals {
         text.push_str(&format!("  {name:<12} {bytes:>12} bytes\n"));
     }
