@@ -25,6 +25,7 @@ pub mod investigate;
 pub mod json;
 pub mod mcp;
 pub mod mcp_install;
+mod mcp_prompts;
 mod mcp_schema;
 pub mod port;
 pub mod prescribe;
