@@ -26,6 +26,11 @@ use crate::audit_strip::{
 use crate::cli::StrictMode;
 use crate::fs_util::resolve_cwd;
 
+#[path = "audit_trait_impl.rs"]
+mod audit_trait_impl;
+
+use audit_trait_impl::trait_impl_lines;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -291,6 +296,7 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
     let is_lib_rs = rel_path == "src/lib.rs" || rel_path.ends_with("/src/lib.rs");
 
     let scopes = line_scopes(&stripped, path_scope);
+    let in_trait_impl = trait_impl_lines(&stripped);
     let async_functions = AsyncFunctions::scan(&stripped, &comment_boundaries, |line| {
         scopes[line].code.is_production_code()
     });
@@ -480,7 +486,8 @@ fn audit_lines(lines: &[&str], rel_path: &str) -> (Vec<Finding>, usize) {
         };
         let fn_code = fn_span.as_deref().unwrap_or(code);
 
-        if finding_scope.is_production_code() && has_raw_bool_param(fn_code) {
+        if finding_scope.is_production_code() && !in_trait_impl[idx] && has_raw_bool_param(fn_code)
+        {
             findings.push(Finding {
                 rule: "RAW_BOOL_PARAM".to_owned(),
                 severity: Severity::Warn,
