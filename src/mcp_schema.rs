@@ -257,6 +257,14 @@ pub(crate) fn tools_list() -> JsonValue {
                         "receipt",
                         prop_bool("Write verification receipt to .ohmyrust/receipt.json"),
                     ),
+                    (
+                        "coverage",
+                        prop_bool("Run cargo llvm-cov --json --summary-only coverage step"),
+                    ),
+                    (
+                        "min_coverage",
+                        prop_num("Minimum line coverage percentage (0-100) required to pass"),
+                    ),
                 ],
                 Vec::new(),
             ),

@@ -82,6 +82,7 @@ mod tests {
             status: GateStatus::Pass,
             exit_code: 0,
             score: Some(95),
+            coverage_pct: None,
             cwd: PathBuf::from("/tmp/example"),
             error: None,
             gates: vec![
